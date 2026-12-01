@@ -10,6 +10,7 @@ import 'package:http/io_client.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shelf/shelf.dart';
+import 'package:shelf/shelf_io.dart' as shelf_io;
 
 void main() {
   final realHttp = HttpClient();
@@ -47,6 +48,37 @@ void main() {
     );
     expect(await storage.resolve('../'), isNull);
     expect(await storage.resolve('missing'), isNull);
+  });
+
+  test('an upload buffered before the inbox opens returns a response', () async {
+    final server = await shelf_io.serve(
+      (request) async {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        return storage.upload(request);
+      },
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    try {
+      final response = await client
+          .post(
+            Uri.parse('http://127.0.0.1:${server.port}/upload'),
+            headers: {
+              'content-type': 'multipart/form-data; boundary=ezsharetest',
+              'connection': 'close',
+            },
+            body:
+                '--ezsharetest\r\nContent-Disposition: form-data; name="file"; filename="lan.txt"\r\n\r\nLAN test\n\r\n--ezsharetest--\r\n',
+          )
+          .timeout(const Duration(seconds: 3));
+      expect(response.statusCode, 200);
+      expect(
+        await File(p.join(root.path, 'lan.txt')).readAsString(),
+        'LAN test\n',
+      );
+    } finally {
+      await server.close(force: true);
+    }
   });
 
   test(

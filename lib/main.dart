@@ -3,11 +3,17 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:ezshare/pages/nearby_page.dart';
+import 'package:ezshare/pages/receive_page.dart';
 import 'package:ezshare/pages/send_page.dart';
 import 'package:ezshare/pages/server_page.dart';
 import 'package:ezshare/pages/send_receive_page.dart';
+import 'package:ezshare/services/file_receive_service.dart';
+import 'package:ezshare/services/background_nearby.dart';
+import 'package:ezshare/services/transfer_notifications.dart';
 import 'package:ezshare/widgets/user_header.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
@@ -50,16 +56,47 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
+  static const _nearbyShare = MethodChannel('com.gnomera.ezshare/nearby_share');
   StreamSubscription<List<SharedMediaFile>>? _intentDataStreamSubscription;
   final ReceiveSharingIntent _receiveSharingIntent =
       ReceiveSharingIntent.instance;
   final _navigator = GlobalKey<NavigatorState>();
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+  late final AppLifecycleListener _lanLifecycle;
+  StreamSubscription<String>? _receivedSubscription;
   List<SharedMediaFile> _initialFiles = [];
   bool _loading = true;
+  bool _inboxOpen = false;
 
   @override
   void initState() {
     super.initState();
+
+    final background = BackgroundNearby.instance;
+    background.attach();
+    _lanLifecycle = AppLifecycleListener(
+      onResume: background.resume,
+      onPause: background.pause,
+      onDetach: background.detach,
+    );
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      background.resume();
+    }
+    _receivedSubscription = FileReceiveService.instance.onFileReceived.listen((
+      name,
+    ) {
+      _messenger.currentState?.showSnackBar(
+        SnackBar(content: Text('Received $name')),
+      );
+    });
+    if (Platform.isAndroid) {
+      _nearbyShare.setMethodCallHandler((call) async {
+        if (call.method == 'available') await _openNearbyShares();
+      });
+      TransferNotifications.channel.setMethodCallHandler((call) async {
+        if (call.method == 'openInbox') await _openRequestedInbox();
+      });
+    }
 
     // Live share (when app is already open)
     _intentDataStreamSubscription = _receiveSharingIntent
@@ -90,13 +127,74 @@ class _MyAppState extends State<MyApp> {
     } catch (_) {
       // Sharing intents may be unavailable on this platform.
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() => _loading = false);
+        if (Platform.isAndroid) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            unawaited(_openNearbyShares());
+            unawaited(_openRequestedInbox());
+          });
+        }
+      }
+    }
+  }
+
+  Future<void> _openRequestedInbox() async {
+    if (!mounted || _loading || _navigator.currentState == null) return;
+    final bool? requested;
+    try {
+      requested = await TransferNotifications.channel.invokeMethod<bool>(
+        'takeOpenInbox',
+      );
+    } on PlatformException {
+      return;
+    } on MissingPluginException {
+      return;
+    }
+    if (!mounted || requested != true || _inboxOpen) return;
+    _inboxOpen = true;
+    try {
+      await _navigator.currentState!.push<void>(
+        MaterialPageRoute(builder: (_) => const ReceivePage(inboxOnly: true)),
+      );
+    } finally {
+      _inboxOpen = false;
+    }
+  }
+
+  Future<void> _openNearbyShares() async {
+    if (!mounted || _loading || _navigator.currentState == null) return;
+    try {
+      final shares = await _nearbyShare.invokeListMethod<List<Object?>>(
+        'takePending',
+      );
+      if (!mounted || shares == null) return;
+      for (final share in shares) {
+        _navigator.currentState!.push<void>(
+          MaterialPageRoute(
+            builder: (_) => SendPage(nearbySharedPaths: share.cast<String>()),
+          ),
+        );
+      }
+    } on PlatformException {
+      _messenger.currentState?.showSnackBar(
+        const SnackBar(content: Text('Could not open shared files')),
+      );
+    } on MissingPluginException {
+      // The bridge is only available in the Android activity.
     }
   }
 
   @override
   void dispose() {
+    if (Platform.isAndroid) {
+      _nearbyShare.setMethodCallHandler(null);
+      TransferNotifications.channel.setMethodCallHandler(null);
+    }
     _intentDataStreamSubscription?.cancel();
+    _receivedSubscription?.cancel();
+    _lanLifecycle.dispose();
+    BackgroundNearby.instance.release();
     super.dispose();
   }
 
@@ -127,6 +225,7 @@ class _MyAppState extends State<MyApp> {
             child: child!,
           ),
       navigatorKey: _navigator,
+      scaffoldMessengerKey: _messenger,
       title: 'EZShare',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
@@ -233,6 +332,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     await prefs.setString('username', _usernameController.text.trim());
     await prefs.setBool('hasLaunched', true);
     if (!mounted) return;
+    unawaited(BackgroundNearby.instance.startConfigured());
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(builder: (_) => const HomeScaffold()),
@@ -322,7 +422,11 @@ class _HomeScaffoldState extends State<HomeScaffold> {
   int _selectedIndex = 0;
   String _username = 'User';
 
-  final List<Widget> _pages = [const ServerPage(), const SendReceivePage()];
+  final List<Widget> _pages = [
+    const ServerPage(),
+    const SendReceivePage(),
+    const NearbyPage(),
+  ];
 
   @override
   void initState() {
@@ -434,6 +538,7 @@ class _HomeScaffoldState extends State<HomeScaffold> {
             icon: Icon(Icons.send),
             label: 'Send/Receive',
           ),
+          BottomNavigationBarItem(icon: Icon(Icons.wifi), label: 'Nearby'),
         ],
       ),
     );

@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:shelf/shelf.dart';
 
 String createSessionKey() {
@@ -69,6 +70,22 @@ class TransferDirectory {
   final String root;
   static final Set<String> _pending = {};
 
+  static Future<TransferDirectory> openInbox() async {
+    final documents = await getApplicationDocumentsDirectory();
+    var directory = Directory(p.join(documents.path, 'EZShareReceived'));
+    if (Platform.isAndroid) {
+      final shared = Directory('/storage/emulated/0/EZShareReceived');
+      try {
+        await shared.create(recursive: true);
+        directory = shared;
+      } on FileSystemException {
+        // Fall back to app storage when shared storage is unavailable.
+      }
+    }
+    await directory.create(recursive: true);
+    return open(directory.path);
+  }
+
   static Future<TransferDirectory> open(String path) async {
     final directory = Directory(path);
     if (!await directory.exists()) {
@@ -118,6 +135,7 @@ class TransferDirectory {
     Request request, {
     String path = '',
     void Function(int bytes)? onBytes,
+    void Function(String name, int? total)? onStarted,
     void Function(String name, int bytes, int? total)? onProgress,
     void Function(String name, bool completed)? onFinished,
   }) async {
@@ -144,18 +162,6 @@ class TransferDirectory {
 
     // The MIME parser reports malformed endings on its outer stream while a
     // consumer may still be waiting for the active part to finish.
-    late StreamSubscription<List<int>> bodySubscription;
-    final body = StreamController<List<int>>(
-      onPause: () => bodySubscription.pause(),
-      onResume: () => bodySubscription.resume(),
-    );
-    body.onListen = () {
-      bodySubscription = request.read().listen(
-        body.add,
-        onError: body.addError,
-        onDone: () => unawaited(body.close()),
-      );
-    };
     final parts = StreamController<MimeMultipart>();
     var invalid = false;
     void Function()? abortPart;
@@ -167,13 +173,16 @@ class TransferDirectory {
       unawaited(parts.close());
     }
 
-    final parser =
+    late final StreamSubscription<MimeMultipart> parser;
+    parser =
         runZonedGuarded(
           () => MimeMultipartTransformer(boundary)
-              .bind(body.stream)
+              .bind(request.read())
               .listen(
                 (part) {
-                  bodySubscription.pause();
+                  // Backpressure belongs to the parser so its body stream can
+                  // still deliver completion when the last part is consumed.
+                  parser.pause();
                   parts.add(part);
                 },
                 onError: fail,
@@ -206,7 +215,7 @@ class TransferDirectory {
           );
           unawaited(chunks.close());
         };
-        bodySubscription.resume();
+        parser.resume();
         if (invalid) abortPart?.call();
       };
       return chunks.stream;
@@ -252,6 +261,7 @@ class TransferDirectory {
           var bytes = 0;
           started = true;
           try {
+            onStarted?.call(name, total);
             await for (final chunk in readPart(part)) {
               await output.writeFrom(chunk);
               bytes += chunk.length;
@@ -286,7 +296,6 @@ class TransferDirectory {
     } on IOException {
       return Response(400, body: 'Upload interrupted');
     } finally {
-      await bodySubscription.cancel();
       await parser.cancel();
     }
     return saved == 0

@@ -1,15 +1,25 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:ezshare/services/transfer_directory.dart';
+import 'package:ezshare/services/lan_presence.dart';
+import 'package:ezshare/services/transfer_notifications.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:dio/dio.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 class SendPage extends StatefulWidget {
   final List<SharedMediaFile>? initialSharedFiles;
+  final LanPeer? nearbyPeer;
+  final List<String>? nearbySharedPaths;
 
-  const SendPage({super.key, this.initialSharedFiles});
+  const SendPage({
+    super.key,
+    this.initialSharedFiles,
+    this.nearbyPeer,
+    this.nearbySharedPaths,
+  });
 
   @override
   State<SendPage> createState() => _SendPageState();
@@ -17,14 +27,32 @@ class SendPage extends StatefulWidget {
 
 class _SendPageState extends State<SendPage> {
   Uri? _receiver;
+  LanPeer? _nearbyPeer;
   CancelToken? _sendCancellation;
   List<PlatformFile> _selectedFiles = [];
   bool _isSending = false;
+  bool _sharedFilesSent = false;
+  final _sentSharedPaths = <String>{};
   Map<String, double> _uploadProgress = {};
+  bool get _isNearbyShare => widget.nearbySharedPaths != null;
 
   @override
   void initState() {
     super.initState();
+    _nearbyPeer = widget.nearbyPeer;
+    if (widget.nearbySharedPaths case final paths?) {
+      _selectedFiles =
+          paths
+              .map(
+                (path) => PlatformFile(
+                  name: File(path).uri.pathSegments.last,
+                  path: path,
+                  size: 0,
+                ),
+              )
+              .toList();
+      return;
+    }
 
     if (widget.initialSharedFiles != null &&
         widget.initialSharedFiles!.isNotEmpty) {
@@ -45,7 +73,72 @@ class _SendPageState extends State<SendPage> {
   @override
   void dispose() {
     _sendCancellation?.cancel();
+    if (widget.nearbySharedPaths case final paths?) {
+      for (final path in paths) {
+        unawaited(_deleteNearbyShare(File(path)));
+      }
+    }
     super.dispose();
+  }
+
+  Future<void> _deleteNearbyShare(File file) async {
+    try {
+      await file.delete();
+      await file.parent.delete();
+    } on FileSystemException {
+      // Android may have already reclaimed the cached share.
+    }
+  }
+
+  Widget _nearbyShareRecipients() {
+    if (_selectedFiles.isEmpty) {
+      return const Text('No shared files could be opened.');
+    }
+    final lan = LanPresence.instance;
+    return ListenableBuilder(
+      listenable: lan,
+      builder: (context, _) {
+        final peers =
+            lan.online.where((peer) => lan.isPaired(peer.id)).toList();
+        if (peers.isEmpty) {
+          return Text(
+            lan.error ??
+                (lan.paired.isEmpty
+                    ? 'Pair a device in EZShare’s Nearby tab first.'
+                    : 'Looking for paired devices. Keep EZShare open on the other device.'),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('Send to a paired device'),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 200),
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final peer in peers)
+                    ListTile(
+                      leading: const Icon(Icons.devices),
+                      title: Text(peer.name),
+                      subtitle: Text(peer.address.host),
+                      trailing: const Icon(Icons.send),
+                      onTap: () {
+                        if (_isSending) return;
+                        if (_nearbyPeer?.id != peer.id) {
+                          _sentSharedPaths.clear();
+                        }
+                        _nearbyPeer = peer;
+                        _sendFiles();
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _startFlow() async {
@@ -59,8 +152,34 @@ class _SendPageState extends State<SendPage> {
       }
     }
 
-    // If no receiver IP yet, go to QR scan
-    if (_receiver == null) {
+    if (_receiver == null && _nearbyPeer == null) {
+      final lan = LanPresence.instance;
+      final paired = lan.online.where((peer) => lan.isPaired(peer.id)).toList();
+      if (paired.isNotEmpty) {
+        final destination = await showDialog<({LanPeer? peer})>(
+          context: context,
+          builder:
+              (context) => SimpleDialog(
+                title: const Text('Choose a receiver'),
+                children: [
+                  for (final peer in paired)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.pop(context, (peer: peer)),
+                      child: Text('${peer.name} · ${peer.address.host}'),
+                    ),
+                  SimpleDialogOption(
+                    onPressed: () => Navigator.pop(context, (peer: null)),
+                    child: const Text('Scan QR or enter receiver manually'),
+                  ),
+                ],
+              ),
+        );
+        if (!mounted || destination == null) return;
+        setState(() => _nearbyPeer = destination.peer);
+      }
+    }
+
+    if (_receiver == null && _nearbyPeer == null) {
       final scannedIp = await Navigator.push<Uri>(
         context,
         MaterialPageRoute(builder: (_) => const QrScannerPage()),
@@ -98,13 +217,16 @@ class _SendPageState extends State<SendPage> {
   }
 
   Future<void> _sendFiles() async {
-    if (_receiver == null || _selectedFiles.isEmpty) {
+    if ((_receiver == null && _nearbyPeer == null) || _selectedFiles.isEmpty) {
       return;
     }
 
     setState(() {
       _isSending = true;
-      _uploadProgress = {};
+      _uploadProgress = {
+        for (final file in _selectedFiles)
+          if (_sentSharedPaths.contains(file.path)) file.name: 1.0,
+      };
     });
 
     final dio = Dio(
@@ -114,11 +236,13 @@ class _SendPageState extends State<SendPage> {
       ),
     );
     final cancellation = _sendCancellation = CancelToken();
+    final sent = <String>[];
 
     try {
       for (final file in _selectedFiles) {
         final filePath = file.path;
         if (filePath == null) throw StateError('File unavailable');
+        if (_sentSharedPaths.contains(filePath)) continue;
 
         final fileName = file.name;
 
@@ -126,8 +250,17 @@ class _SendPageState extends State<SendPage> {
           'file': await MultipartFile.fromFile(filePath, filename: fileName),
         });
 
+        final peer = _nearbyPeer;
+        final destination =
+            peer == null
+                ? null
+                : await LanPresence.instance.prepareUpload(peer, cancellation);
+        final uploadUrl =
+            destination?.url ??
+            _receiver!.replace(path: '${_receiver!.path}/upload');
         await dio.post(
-          _receiver!.replace(path: '${_receiver!.path}/upload').toString(),
+          uploadUrl.toString(),
+          options: Options(headers: destination?.headers),
           cancelToken: cancellation,
           data: formData,
           onSendProgress: (sent, total) {
@@ -139,25 +272,35 @@ class _SendPageState extends State<SendPage> {
           },
         );
 
+        sent.add(fileName);
         if (!mounted) return;
         setState(() {
           _uploadProgress[fileName] = 1.0;
+          if (_isNearbyShare) _sentSharedPaths.add(filePath);
         });
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('All files sent successfully!')),
       );
+      if (_isNearbyShare) setState(() => _sharedFilesSent = true);
     } catch (error) {
       if (mounted) {
         final message = error is DioException ? error.response?.data : null;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(message is String ? message : 'Could not send files'),
+            content: Text(
+              message is String && message.isNotEmpty
+                  ? message
+                  : error is StateError
+                  ? error.message
+                  : 'Could not send files',
+            ),
           ),
         );
       }
     } finally {
+      unawaited(TransferNotifications.sent(sent));
       dio.close();
       _sendCancellation = null;
       if (mounted) setState(() => _isSending = false);
@@ -177,17 +320,18 @@ class _SendPageState extends State<SendPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Send Files'),
+        title: Text(_isNearbyShare ? 'Send to Nearby' : 'Send Files'),
         backgroundColor: Colors.black,
         foregroundColor: const Color(0xFFed8627),
         actions: [
-          if (!_isSending)
+          if (!_isSending && !_isNearbyShare)
             IconButton(
               icon: const Icon(Icons.refresh),
               onPressed: () {
                 // Reset and restart flow
                 setState(() {
                   _receiver = null;
+                  _nearbyPeer = widget.nearbyPeer;
                   _selectedFiles.clear();
                   _uploadProgress.clear();
                 });
@@ -201,9 +345,11 @@ class _SendPageState extends State<SendPage> {
         padding: const EdgeInsets.all(20),
         child: Column(
           children: [
-            if (_receiver != null)
+            if (_isNearbyShare && !_isSending && !_sharedFilesSent)
+              _nearbyShareRecipients(),
+            if (_receiver != null || _nearbyPeer != null)
               Text(
-                'Receiver: ${_receiver!.authority}',
+                'Receiver: ${_nearbyPeer?.name ?? _receiver!.authority}',
                 style: const TextStyle(
                   color: Color(0xFFed8627),
                   fontSize: 16,
@@ -262,6 +408,16 @@ class _QrScannerPageState extends State<QrScannerPage> {
   final MobileScannerController controller = MobileScannerController();
   bool _scanned = false;
 
+  Future<void> _pairWithCode() async {
+    final receiver = await showDialog<Uri>(
+      context: context,
+      builder: (_) => const _PairingDialog(),
+    );
+    if (!mounted || _scanned || receiver == null) return;
+    _scanned = true;
+    Navigator.pop(context, receiver);
+  }
+
   Future<void> _showManualLinkDialog() async {
     final formKey = GlobalKey<FormState>();
     String input = '';
@@ -310,7 +466,7 @@ class _QrScannerPageState extends State<QrScannerPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Scan Receiver QR'),
+        title: const Text('Connect to Receiver'),
         backgroundColor: Colors.black,
         foregroundColor: const Color(0xFFed8627),
         actions: [
@@ -322,6 +478,13 @@ class _QrScannerPageState extends State<QrScannerPage> {
         ],
       ),
       backgroundColor: Colors.black,
+      bottomNavigationBar: SafeArea(
+        child: TextButton.icon(
+          onPressed: _pairWithCode,
+          icon: const Icon(Icons.pin),
+          label: const Text('Pair with code'),
+        ),
+      ),
       body: MobileScanner(
         controller: controller,
         onDetect: (capture) {
@@ -345,5 +508,115 @@ class _QrScannerPageState extends State<QrScannerPage> {
   void dispose() {
     controller.dispose();
     super.dispose();
+  }
+}
+
+class _PairingDialog extends StatefulWidget {
+  const _PairingDialog();
+
+  @override
+  State<_PairingDialog> createState() => _PairingDialogState();
+}
+
+class _PairingDialogState extends State<_PairingDialog> {
+  final _address = TextEditingController();
+  final _code = TextEditingController();
+  final _dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(seconds: 5),
+      followRedirects: false,
+      responseType: ResponseType.plain,
+    ),
+  );
+  bool _pairing = false;
+  String? _error;
+
+  Future<void> _pair() async {
+    final address = parseSharingLink(_address.text, defaultPort: 0);
+    final code = _code.text.trim();
+    if (address == null ||
+        address.port < 1 ||
+        address.port > 65535 ||
+        address.path.isNotEmpty ||
+        !RegExp(r'^\d{6}$').hasMatch(code)) {
+      setState(
+        () =>
+            _error =
+                'Enter the receiver address with its port and the six-digit code.',
+      );
+      return;
+    }
+    setState(() {
+      _pairing = true;
+      _error = null;
+    });
+    try {
+      final response = await _dio.post<String>(
+        address.replace(path: '/pair').toString(),
+        options: Options(headers: {'x-ezshare-pairing-code': code}),
+      );
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      final key = response.data;
+      if (key != null && RegExp(r'^[A-Za-z0-9_-]{32}$').hasMatch(key)) {
+        Navigator.pop(context, address.replace(path: '/$key'));
+        return;
+      }
+      setState(() => _error = 'The receiver returned an invalid response.');
+    } on DioException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = switch (error.response?.statusCode) {
+          403 => 'Incorrect code. Check the code shown on the receiver.',
+          429 => 'Pairing is locked. Generate a new code on the receiver.',
+          404 => 'This receiver may require a QR code or receiver link.',
+          _ => 'Could not reach the receiver. Check the address and Wi-Fi.',
+        };
+      });
+    }
+    if (mounted) setState(() => _pairing = false);
+  }
+
+  @override
+  void dispose() {
+    _dio.close(force: true);
+    _address.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('Pair with code'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('Open Receive Files on the other device.'),
+          TextField(
+            controller: _address,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(labelText: 'Receiver address'),
+          ),
+          TextField(
+            controller: _code,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'Pairing code'),
+          ),
+          if (_error != null) Text(_error!),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _pairing ? null : _pair,
+          child: Text(_pairing ? 'Pairing…' : 'Pair'),
+        ),
+      ],
+    );
   }
 }
