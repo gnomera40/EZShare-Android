@@ -1,0 +1,441 @@
+// lib/main.dart
+import 'dart:async';
+import 'dart:io';
+
+import 'package:device_info_plus/device_info_plus.dart';
+import 'package:ezshare/pages/send_page.dart';
+import 'package:ezshare/pages/server_page.dart';
+import 'package:ezshare/pages/send_receive_page.dart';
+import 'package:ezshare/widgets/user_header.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+final deviceInfo = DeviceInfoPlugin();
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  FlutterForegroundTask.init(
+    androidNotificationOptions: AndroidNotificationOptions(
+      channelId: 'ezshare_channel_id',
+      channelName: 'EZShare Foreground Service',
+      channelDescription: 'Keeps EZShare running in background',
+      channelImportance: NotificationChannelImportance.HIGH,
+      priority: NotificationPriority.HIGH,
+    ),
+    iosNotificationOptions: IOSNotificationOptions(),
+    foregroundTaskOptions: ForegroundTaskOptions(
+      eventAction: ForegroundTaskEventAction.nothing(),
+      allowWakeLock: true,
+      allowWifiLock: true,
+      autoRunOnBoot: false,
+    ),
+  );
+
+  final prefs = await SharedPreferences.getInstance();
+  final hasLaunched = prefs.getBool('hasLaunched') ?? false;
+
+  runApp(MyApp(showOnboarding: !hasLaunched));
+}
+
+class MyApp extends StatefulWidget {
+  final bool showOnboarding;
+  const MyApp({super.key, required this.showOnboarding});
+
+  @override
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  StreamSubscription<List<SharedMediaFile>>? _intentDataStreamSubscription;
+  final ReceiveSharingIntent _receiveSharingIntent =
+      ReceiveSharingIntent.instance;
+  final _navigator = GlobalKey<NavigatorState>();
+  List<SharedMediaFile> _initialFiles = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+
+    // Live share (when app is already open)
+    _intentDataStreamSubscription = _receiveSharingIntent
+        .getMediaStream()
+        .listen(
+          (files) {
+            if (files.isNotEmpty && mounted) {
+              _navigator.currentState?.push(
+                MaterialPageRoute(
+                  builder: (_) => SendPage(initialSharedFiles: files),
+                ),
+              );
+            }
+          },
+          onError: (err) {
+            debugPrint('Could not receive shared media');
+          },
+        );
+
+    // Share launch (cold start)
+    _loadInitialMedia();
+  }
+
+  Future<void> _loadInitialMedia() async {
+    try {
+      _initialFiles = await _receiveSharingIntent.getInitialMedia();
+      if (_initialFiles.isNotEmpty) await _receiveSharingIntent.reset();
+    } catch (_) {
+      // Sharing intents may be unavailable on this platform.
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _intentDataStreamSubscription?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const MaterialApp(
+        home: Scaffold(body: Center(child: CircularProgressIndicator())),
+      );
+    }
+
+    Widget startScreen;
+    if (_initialFiles.isNotEmpty) {
+      startScreen = SendPage(initialSharedFiles: _initialFiles);
+    } else {
+      startScreen =
+          widget.showOnboarding
+              ? const OnboardingScreen()
+              : const HomeScaffold();
+    }
+
+    return MaterialApp(
+      builder:
+          (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(0.8)),
+            child: child!,
+          ),
+      navigatorKey: _navigator,
+      title: 'EZShare',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        fontFamily: 'Segoe UI',
+        brightness: Brightness.dark,
+        scaffoldBackgroundColor: Colors.black,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFFed8627),
+          brightness: Brightness.dark,
+        ),
+        useMaterial3: true,
+      ),
+      home: startScreen,
+    );
+  }
+}
+
+class OnboardingScreen extends StatefulWidget {
+  const OnboardingScreen({super.key});
+
+  @override
+  State<OnboardingScreen> createState() => _OnboardingScreenState();
+}
+
+class _OnboardingScreenState extends State<OnboardingScreen> {
+  final TextEditingController _usernameController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedUsername();
+  }
+
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSavedUsername() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    final savedUsername = prefs.getString('username');
+    if (savedUsername != null && savedUsername.isNotEmpty) {
+      setState(() {
+        _usernameController.text = savedUsername;
+      });
+    } else {
+      String deviceModel;
+
+      if (Platform.isAndroid) {
+        final androidInfo = await deviceInfo.androidInfo;
+        deviceModel = androidInfo.model;
+      } else if (Platform.isIOS) {
+        final iosInfo = await deviceInfo.iosInfo;
+        deviceModel = iosInfo.utsname.machine;
+      } else {
+        deviceModel = 'Unknown Device';
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _usernameController.text = deviceModel;
+      });
+    }
+  }
+
+  Future<void> _handlePermissions() async {
+    await _requestNotificationPermission();
+    await _requestStoragePermission();
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    if (!Platform.isAndroid) return;
+    if (await Permission.notification.isDenied) {
+      await Permission.notification.request();
+    }
+  }
+
+  Future<void> _requestStoragePermission() async {
+    if (Platform.isAndroid) {
+      final androidInfo = await deviceInfo.androidInfo;
+      final sdkInt = androidInfo.version.sdkInt;
+
+      bool granted = false;
+
+      if (sdkInt >= 30) {
+        var status = await Permission.manageExternalStorage.status;
+        granted = status.isGranted;
+        if (!granted) {
+          granted = await Permission.manageExternalStorage.request().isGranted;
+        }
+      } else {
+        var status = await Permission.storage.status;
+        granted = status.isGranted;
+        if (!granted) {
+          granted = await Permission.storage.request().isGranted;
+        }
+      }
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    await prefs.setString('username', _usernameController.text.trim());
+    await prefs.setBool('hasLaunched', true);
+    if (!mounted) return;
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (_) => const HomeScaffold()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24.0),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                "📦 Welcome to EZShare",
+                style: TextStyle(
+                  fontSize: 26,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white,
+                ),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 20),
+              TextField(
+                controller: _usernameController,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white),
+                cursorColor: const Color(0xFFed8627),
+                decoration: InputDecoration(
+                  hintText: "Enter your username",
+                  hintStyle: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.6),
+                  ),
+                  filled: true,
+                  fillColor: Colors.grey[900],
+                  contentPadding: const EdgeInsets.symmetric(
+                    vertical: 16,
+                    horizontal: 20,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(
+                      color: Color(0xFFed8627),
+                      width: 2,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      bottomNavigationBar: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
+        child: ElevatedButton(
+          onPressed: _handlePermissions,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFFed8627),
+            foregroundColor: Colors.black,
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          ),
+          child: const Text("Get Started"),
+        ),
+      ),
+    );
+  }
+}
+
+class HomeScaffold extends StatefulWidget {
+  const HomeScaffold({super.key});
+
+  @override
+  State<HomeScaffold> createState() => _HomeScaffoldState();
+}
+
+class _HomeScaffoldState extends State<HomeScaffold> {
+  int _selectedIndex = 0;
+  String _username = 'User';
+
+  final List<Widget> _pages = [const ServerPage(), const SendReceivePage()];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadUsername();
+  }
+
+  Future<void> _loadUsername() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _username = prefs.getString('username') ?? 'User';
+    });
+  }
+
+  Future<void> _showEditUsernameDialog(BuildContext context) async {
+    final TextEditingController controller = TextEditingController(
+      text: _username,
+    );
+
+    await showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: Colors.grey[900],
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          title: const Text(
+            "Edit Username",
+            style: TextStyle(color: Colors.white),
+          ),
+          content: TextField(
+            controller: controller,
+            style: const TextStyle(color: Colors.white),
+            decoration: InputDecoration(
+              hintText: "Enter new username",
+              hintStyle: TextStyle(color: Colors.white70),
+              filled: true,
+              fillColor: Colors.black,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context), // Back button
+              child: const Text(
+                "Back",
+                style: TextStyle(color: Colors.white70),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFed8627),
+                foregroundColor: Colors.black,
+              ),
+              onPressed: () async {
+                final newUsername = controller.text.trim();
+                if (newUsername.isNotEmpty) {
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setString('username', newUsername);
+                  if (!mounted || !context.mounted) return;
+                  setState(() {
+                    _username = newUsername;
+                  });
+                }
+                Navigator.pop(context); // Close popup after saving
+              },
+              child: const Text("Save"),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("EZShare"),
+        centerTitle: true,
+        backgroundColor: const Color(0xFF895020),
+      ),
+      body: Column(
+        children: [
+          UserHeader(
+            username: _username,
+            onSettingsTap: () {
+              _showEditUsernameDialog(context);
+            },
+          ),
+          Expanded(
+            child: IndexedStack(index: _selectedIndex, children: _pages),
+          ),
+        ],
+      ),
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _selectedIndex,
+        backgroundColor: Colors.black,
+        selectedItemColor: const Color(0xFFed8627),
+        unselectedItemColor: Colors.white60,
+        onTap: (index) => setState(() => _selectedIndex = index),
+        items: const [
+          BottomNavigationBarItem(icon: Icon(Icons.share), label: 'Server'),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.send),
+            label: 'Send/Receive',
+          ),
+        ],
+      ),
+    );
+  }
+}
