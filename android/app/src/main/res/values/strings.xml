@@ -1,3 +1,3 @@
 <resources>
-    <string name="nearby_share_label">Nearby Share</string>
+    <string name="qr_share_label">QR Code</string>
 </resources>

@@ -64,6 +64,24 @@ bool isTransferFilename(String name) {
           ).hasMatch(name));
 }
 
+bool isFolderComponent(String name) =>
+    isTransferFilename(name) &&
+    name.length <= 255 &&
+    !RegExp(r'[<>"|?*\x7f]').hasMatch(name) &&
+    !RegExp(
+      r'^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:[ ]*\.|$)',
+      caseSensitive: false,
+    ).hasMatch(name);
+
+String? decodeFolderName(String value) {
+  if (value.length > 8192) return null;
+  try {
+    return utf8.decode(base64Url.decode(value));
+  } on FormatException {
+    return null;
+  }
+}
+
 class TransferDirectory {
   TransferDirectory._(this.root);
 
@@ -131,6 +149,25 @@ class TransferDirectory {
         (entry) => entry is! Link && !_isStagingName(p.basename(entry.path)),
       );
 
+  Future<String> createSenderFolder(String sender) async {
+    var name = sender
+        .replaceAll(RegExp(r'[\\/:<>"|?*\x00-\x1f\x7f]'), '_')
+        .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
+    if (!isTransferFilename(name)) {
+      name = 'Sender ${name.isEmpty ? 'Unknown' : name}';
+    }
+    final directory = Directory(p.join(root, name));
+    try {
+      await directory.create();
+    } on FileSystemException {
+      if (!await directory.exists()) rethrow;
+    }
+    if (await resolve(name) == null) {
+      throw FileSystemException('Sender folder unavailable', directory.path);
+    }
+    return name;
+  }
+
   Future<Response> upload(
     Request request, {
     String path = '',
@@ -138,6 +175,7 @@ class TransferDirectory {
     void Function(String name, int? total)? onStarted,
     void Function(String name, int bytes, int? total)? onProgress,
     void Function(String name, bool completed)? onFinished,
+    String? folderName,
   }) async {
     final contentType = request.headers[HttpHeaders.contentTypeHeader];
     if (contentType == null) {
@@ -177,7 +215,11 @@ class TransferDirectory {
     parser =
         runZonedGuarded(
           () => MimeMultipartTransformer(boundary)
-              .bind(request.read())
+              .bind(
+                folderName == null
+                    ? request.read()
+                    : request.read().timeout(const Duration(seconds: 30)),
+              )
               .listen(
                 (part) {
                   // Backpressure belongs to the parser so its body stream can
@@ -221,13 +263,73 @@ class TransferDirectory {
       return chunks.stream;
     }
 
+    Directory? tree;
     var saved = 0;
+    var rootSeen = false;
+    var folderBytes = 0;
+    var folderPublished = false;
     try {
+      if (folderName != null) {
+        if (!isFolderComponent(folderName)) {
+          return Response(400, body: 'Invalid folder name');
+        }
+        tree = await Directory(target).createTemp('.ezshare-upload-');
+        onStarted?.call(folderName, request.contentLength);
+      }
       await for (final part in parts.stream) {
         final disposition = part.headers['content-disposition'] ?? '';
         final name = RegExp(
           r'(?:^|;\s*)filename="([^"]*)"',
         ).firstMatch(disposition)?.group(1);
+        if (tree != null) {
+          final field = RegExp(
+            r'(?:^|;\s*)name="([^"]*)"',
+          ).firstMatch(disposition)?.group(1);
+          if (!rootSeen) {
+            if (field != 'root' ||
+                !await readPart(part).every((chunk) => chunk.isEmpty)) {
+              return Response(400, body: 'Invalid folder transfer');
+            }
+            rootSeen = true;
+            continue;
+          }
+          final relative = name == null ? null : decodeFolderName(name);
+          final components = relative?.split('/');
+          if (components == null ||
+              components.length > 128 ||
+              !components.every(isFolderComponent)) {
+            return Response(400, body: 'Invalid folder path');
+          }
+          final destination = p.joinAll([tree.path, ...components]);
+          if (field == 'directory') {
+            await Directory(destination).create(recursive: true);
+            if (!await readPart(part).every((chunk) => chunk.isEmpty)) {
+              return Response(400, body: 'Invalid directory entry');
+            }
+          } else if (field == 'file') {
+            final file = File(destination);
+            await file.parent.create(recursive: true);
+            await file.create(exclusive: true);
+            final output = await file.open(mode: FileMode.write);
+            try {
+              await for (final chunk in readPart(part)) {
+                await output.writeFrom(chunk);
+                folderBytes += chunk.length;
+                onProgress?.call(
+                  folderName!,
+                  folderBytes,
+                  request.contentLength,
+                );
+              }
+              await output.flush();
+            } finally {
+              await output.close();
+            }
+          } else {
+            return Response(400, body: 'Invalid folder entry');
+          }
+          continue;
+        }
         if (name == null || name.isEmpty) {
           await readPart(part).drain<void>();
           continue;
@@ -289,6 +391,29 @@ class TransferDirectory {
           }
         }
       }
+      if (tree != null && folderName != null) {
+        if (!rootSeen || await resolve(path) != target) {
+          return Response(409, body: 'Folder destination changed');
+        }
+        for (var copy = 1; copy <= 1000; copy++) {
+          final suffix = copy == 1 ? '' : ' ($copy)';
+          // Leave room for the suffix without splitting a UTF-8 character.
+          var stem = folderName;
+          while (utf8.encode(stem).length + suffix.length > 255) {
+            stem = String.fromCharCodes(stem.runes.take(stem.runes.length - 1));
+          }
+          final name = '$stem$suffix';
+          final destination = p.join(target, name);
+          if (FileSystemEntity.typeSync(destination, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+            continue;
+          }
+          tree.renameSync(destination);
+          folderPublished = true;
+          return Response.ok('Folder received');
+        }
+        return Response(409, body: 'Could not find an available folder name');
+      }
     } on FormatException {
       return Response(400, body: 'Invalid or incomplete upload');
     } on FileSystemException {
@@ -297,6 +422,13 @@ class TransferDirectory {
       return Response(400, body: 'Upload interrupted');
     } finally {
       await parser.cancel();
+      if (tree != null) {
+        try {
+          if (!folderPublished) await tree.delete(recursive: true);
+        } finally {
+          onFinished?.call(folderName!, folderPublished);
+        }
+      }
     }
     return saved == 0
         ? Response(400, body: 'No files received')

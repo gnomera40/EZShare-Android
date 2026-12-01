@@ -3,9 +3,11 @@
 mod explorer;
 mod progress;
 mod receiver;
+mod send_to;
 mod sender;
 mod theme;
 mod tray;
+mod tray_badge;
 
 use std::{
     io,
@@ -20,6 +22,14 @@ fn main() {
 }
 
 fn run() -> io::Result<()> {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--send-to")) {
+        let peer = arguments.next().and_then(|id| id.into_string().ok());
+        return tray::send_from_explorer(
+            peer.as_deref(),
+            arguments.map(std::path::PathBuf::from).collect(),
+        );
+    }
     let Some(_instance) = tray::Instance::claim()? else {
         return Ok(());
     };

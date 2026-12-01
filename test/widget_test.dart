@@ -82,6 +82,56 @@ void main() {
   });
 
   test(
+    'folder uploads preserve hierarchy, empty folders and duplicates',
+    () async {
+      String part(String type, String path, [String data = '']) {
+        final encoded = base64Url.encode(utf8.encode(path));
+        return '--folder-test\r\nContent-Disposition: form-data; name="$type"; '
+            'filename="$encoded"\r\n\r\n$data\r\n';
+      }
+
+      Future<Response> upload(String entries) => storage.upload(
+        Request(
+          'POST',
+          Uri.parse('http://localhost/lan/folder'),
+          headers: {
+            'content-type': 'multipart/form-data; boundary=folder-test',
+          },
+          body:
+              '--folder-test\r\nContent-Disposition: form-data; name="root"\r\n\r\n\r\n'
+              '$entries--folder-test--\r\n',
+        ),
+        folderName: 'Photos.v1',
+      );
+
+      for (final folder in ['Photos.v1', 'Photos.v1 (2)']) {
+        final response = await upload(
+          part('directory', 'nested/empty') +
+              part('file', 'nested/photo.txt', 'contents'),
+        );
+        expect(response.statusCode, 200);
+        expect(
+          Directory(p.join(root.path, folder, 'nested', 'empty')).existsSync(),
+          isTrue,
+        );
+        expect(
+          File(
+            p.join(root.path, folder, 'nested', 'photo.txt'),
+          ).readAsStringSync(),
+          'contents',
+        );
+      }
+      final invalid = await upload(part('file', '../escape.txt', 'invalid'));
+      expect(invalid.statusCode, 400);
+      expect(File(p.join(root.path, 'escape.txt')).existsSync(), isFalse);
+      expect(
+        root.listSync().map((item) => p.basename(item.path)),
+        unorderedEquals(['Photos.v1', 'Photos.v1 (2)']),
+      );
+    },
+  );
+
+  test(
     'an incomplete upload leaves neither a file nor a staging directory',
     () async {
       final request = Request(

@@ -40,6 +40,7 @@ dependencies:
   flutter_nsd: ^1.6.0
   dio: ^5.8.0+1
   crypto: ^3.0.6
+  archive: ^4.0.7
   android_intent_plus: ^5.3.0
   device_info_plus: ^11.5.0
   shelf_multipart: ^2.0.1

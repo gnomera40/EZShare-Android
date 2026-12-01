@@ -86,12 +86,17 @@ class _ReceivePageState extends State<ReceivePage> {
       final storage = await TransferDirectory.openInbox();
       if (!mounted) return;
       _inboxPath = storage.root;
-      final existing =
-          await storage
-              .entries(Directory(storage.root))
-              .where((entry) => entry is File)
-              .map((entry) => p.basename(entry.path))
-              .toList();
+      final existing = <String>[];
+      final directories = [Directory(storage.root)];
+      while (directories.isNotEmpty) {
+        await for (final entry in storage.entries(directories.removeLast())) {
+          if (entry is File) {
+            existing.add(p.relative(entry.path, from: storage.root));
+          } else if (entry is Directory) {
+            directories.add(entry);
+          }
+        }
+      }
       if (!mounted) return;
       setState(() {
         _receivedFiles.addAll(

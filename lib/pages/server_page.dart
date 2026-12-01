@@ -224,203 +224,281 @@ class _ServerPageState extends State<ServerPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: Column(
-        children: [
-          // Expanded scrollable content
-          Expanded(
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 500),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Center(
-                          child: Text(
-                            "📂 Directory:",
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    const orange = Color(0xFFed8627);
+    final sharingLink = _sharingLink;
+    final locked = _serverRunning || _changingServer;
+
+    return Material(
+      color: const Color(0xFF0C0B0A),
+      child: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF402618), Color(0xFF171210)],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(color: const Color(0xFF5B3620)),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(15),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF5B3620),
+                          borderRadius: BorderRadius.circular(17),
                         ),
-                        const SizedBox(height: 6),
-                        Center(
-                          child: Text(
-                            _sharedDirectory,
-                            textAlign: TextAlign.center,
-                          ),
+                        child: Icon(
+                          _serverRunning
+                              ? Icons.wifi_tethering
+                              : Icons.dns_outlined,
+                          color: orange,
+                          size: 31,
                         ),
-                        const SizedBox(height: 16),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed:
-                                _changingServer || _serverRunning
-                                    ? null
-                                    : _pickDirectory,
-                            icon: const Icon(Icons.folder),
-                            label: const Text("Change Folder"),
-                            style: ElevatedButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              textStyle: const TextStyle(fontSize: 16),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: TextField(
-                                style: const TextStyle(fontSize: 12),
-                                controller: _portController,
-                                enabled: !_changingServer && !_serverRunning,
-                                keyboardType: TextInputType.number,
-                                decoration: InputDecoration(
-                                  labelText: "Port",
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                ),
-                              ),
+                            Text(
+                              'Folder server',
+                              style: theme.textTheme.headlineSmall,
                             ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              flex: 2,
-                              child: ElevatedButton.icon(
-                                onPressed:
-                                    _changingServer
-                                        ? null
-                                        : (_serverRunning
-                                            ? _stopServer
-                                            : _startServer),
-                                icon: Icon(
-                                  _serverRunning
-                                      ? Icons.stop
-                                      : Icons.play_arrow,
-                                  color: Colors.black,
-                                ),
-                                label: Text(
-                                  _serverRunning
-                                      ? "Stop Server"
-                                      : "Start Server",
-                                  style: const TextStyle(
-                                    color: Colors.black,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor:
-                                      _serverRunning
-                                          ? Colors.red
-                                          : const Color(0xFFed8627),
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 14,
-                                  ),
-                                  textStyle: const TextStyle(fontSize: 16),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _serverRunning
+                                  ? 'Sharing on your local network'
+                                  : 'Share a folder through a browser.',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: colors.onSurfaceVariant,
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
-                        if (_serverRunning && _sharingLink != null) ...[
-                          TextButton.icon(
-                            onPressed:
-                                () => Clipboard.setData(
-                                  ClipboardData(text: _sharingLink!),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _panel(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.folder_outlined, color: orange),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Shared folder',
+                                  style: theme.textTheme.titleMedium,
                                 ),
-                            icon: const Icon(Icons.copy),
-                            label: const Text('Copy sharing link'),
-                          ),
-                          const SizedBox(height: 30),
-                          Center(
-                            child: Text(
-                              _sharingLink!,
-                              style: const TextStyle(
-                                color: Colors.blueAccent,
-                                fontSize: 16,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          Center(
-                            child: Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(12),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Colors.black12,
-                                    blurRadius: 6,
+                                const SizedBox(height: 3),
+                                Text(
+                                  _sharedDirectory.isEmpty
+                                      ? 'Choose a folder'
+                                      : _sharedDirectory,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
                                   ),
-                                ],
-                              ),
-                              child: QrImageView(
-                                data: _sharingLink!,
-                                version: QrVersions.auto,
-                                size: 120,
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: locked ? null : _pickDirectory,
+                            child: const Text('Change'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 104,
+                            child: TextField(
+                              controller: _portController,
+                              enabled: !locked,
+                              keyboardType: TextInputType.number,
+                              inputFormatters: [
+                                FilteringTextInputFormatter.digitsOnly,
+                              ],
+                              decoration: InputDecoration(
+                                labelText: 'Port',
+                                isDense: true,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
                               ),
                             ),
                           ),
-                          const SizedBox(height: 24),
-                          Center(
-                            child: Text(
-                              'Download: ${_mbps.toStringAsFixed(2)} Mbps (${_mbPerSec.toStringAsFixed(2)} MiB/s)\n'
-                              'Upload: ${_uploadMbps.toStringAsFixed(2)} Mbps (${_uploadMBps.toStringAsFixed(2)} MiB/s)',
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size.fromHeight(46),
+                                backgroundColor:
+                                    _serverRunning
+                                        ? const Color(0xFF54321F)
+                                        : orange,
+                                foregroundColor:
+                                    _serverRunning
+                                        ? Colors.white
+                                        : Colors.black,
+                              ),
+                              onPressed:
+                                  _changingServer
+                                      ? null
+                                      : (_serverRunning
+                                          ? _stopServer
+                                          : _startServer),
+                              icon: Icon(
+                                _serverRunning
+                                    ? Icons.stop_outlined
+                                    : Icons.play_arrow,
+                              ),
+                              label: Text(
+                                _serverRunning ? 'Stop server' : 'Start server',
                               ),
                             ),
                           ),
                         ],
+                      ),
+                    ],
+                  ),
+                ),
+                if (sharingLink != null) ...[
+                  const SizedBox(height: 16),
+                  _panel(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          'Share this session',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 14),
+                        Center(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: QrImageView(
+                              data: sharingLink,
+                              size: 154,
+                              backgroundColor: Colors.white,
+                              padding: const EdgeInsets.all(10),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        SelectableText(
+                          sharingLink,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 4),
+                        TextButton.icon(
+                          onPressed: () async {
+                            await Clipboard.setData(
+                              ClipboardData(text: sharingLink),
+                            );
+                            _showSnack('Sharing link copied');
+                          },
+                          icon: const Icon(Icons.copy_outlined),
+                          label: const Text('Copy link'),
+                        ),
+                        const Divider(),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _speed(
+                                'Download',
+                                Icons.south,
+                                _mbps,
+                                _mbPerSec,
+                              ),
+                            ),
+                            Expanded(
+                              child: _speed(
+                                'Upload',
+                                Icons.north,
+                                _uploadMbps,
+                                _uploadMBps,
+                              ),
+                            ),
+                          ],
+                        ),
                       ],
                     ),
                   ),
-                ),
-              ),
-            ),
-          ),
-
-          // Fixed bottom Connect button
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-              child: SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
+                ],
+                const SizedBox(height: 12),
+                TextButton.icon(
                   onPressed:
-                      () => Navigator.push(
+                      () => Navigator.push<void>(
                         context,
                         MaterialPageRoute(builder: (_) => const ConnectPage()),
                       ),
                   icon: const Icon(Icons.link),
-                  label: const Text("Connect"),
-                  style: ElevatedButton.styleFrom(
-                    minimumSize: const Size.fromHeight(
-                      80,
-                    ), // <-- makes button at least 60 px tall
-                    padding: const EdgeInsets.symmetric(vertical: 19),
-                    textStyle: const TextStyle(fontSize: 16),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
+                  label: const Text('Connect to a folder server'),
                 ),
-              ),
+              ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _panel({required Widget child}) => Container(
+    padding: const EdgeInsets.all(15),
+    decoration: BoxDecoration(
+      color: const Color(0xFF1B1816),
+      borderRadius: BorderRadius.circular(19),
+      border: Border.all(color: const Color(0xFF37302A)),
+    ),
+    child: child,
+  );
+
+  Widget _speed(String label, IconData icon, double mbps, double mibps) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: const Color(0xFFed8627), size: 16),
+              const SizedBox(width: 5),
+              Text(label, style: theme.textTheme.labelMedium),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '${mibps.toStringAsFixed(2)} MiB/s',
+            style: theme.textTheme.titleMedium,
+          ),
+          Text(
+            '${mbps.toStringAsFixed(2)} Mbps',
+            style: theme.textTheme.bodySmall,
           ),
         ],
       ),

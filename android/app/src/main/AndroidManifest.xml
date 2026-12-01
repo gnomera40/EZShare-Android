@@ -49,6 +49,9 @@
             <meta-data
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme" />
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/share_shortcuts" />
 
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -77,10 +80,10 @@
         </activity>
 
         <activity-alias
-            android:name=".NearbyShare"
+            android:name=".QrCodeShare"
             android:targetActivity=".MainActivity"
             android:exported="true"
-            android:label="@string/nearby_share_label">
+            android:label="@string/qr_share_label">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
@@ -108,6 +111,11 @@
 
     <!-- 🔍 Required for certain plugins like file/text pickers -->
     <queries>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />

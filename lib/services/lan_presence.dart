@@ -5,8 +5,9 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart'
-    show BaseOptions, CancelToken, Dio, Options, ResponseType;
+    show BaseOptions, CancelToken, Dio, DioException, Options, ResponseType;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shelf/shelf.dart';
@@ -17,12 +18,18 @@ import 'transfer_directory.dart';
 import 'transfer_notifications.dart';
 
 class LanPeer {
-  const LanPeer(this.id, this.name, this.address, this.seen);
+  const LanPeer(this.id, this.name, this.address, this.seen, {this.platform});
 
   final String id;
   final String name;
-  final Uri address;
+  final Uri? address;
   final DateTime seen;
+  final String? platform;
+  String get platformLabel => switch (platform) {
+    'android' => 'Android',
+    'windows' => 'Windows',
+    _ => 'Unknown platform',
+  };
 }
 
 class LanPresence extends ChangeNotifier {
@@ -33,10 +40,12 @@ class LanPresence extends ChangeNotifier {
   static const _protocol = 'ezshare-lan-1';
   static const _probe = 'discover';
   static const _pairPrefix = 'lan.peer.';
+  static const _peerInfoPrefix = 'lan.peer-info.';
   static final _keyPattern = RegExp(r'^[a-zA-Z0-9_-]{32}$');
   static const _requestLifetime = Duration(seconds: 45);
 
   final _online = <String, LanPeer>{};
+  final _known = <String, LanPeer>{};
   final _paired = <String, ({String name, String key})>{};
   final _used = <String, DateTime>{};
   final _pairing = <String>{};
@@ -61,6 +70,48 @@ class LanPresence extends ChangeNotifier {
   bool get running => _server != null;
   String? get pairingCode => _code;
   bool isPaired(String id) => _paired.containsKey(id);
+  bool isOnline(String id) => _online.containsKey(id);
+  Future<LanPeer?> pairedShareTarget(String id) async {
+    start();
+    await _starting;
+    if (!isPaired(id)) return null;
+    return devices.where((peer) => peer.id == id).firstOrNull;
+  }
+
+  Future<void> _publishShareTargets() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await const MethodChannel(
+        'com.gnomera.ezshare/nearby_share',
+      ).invokeMethod<void>('setPairedTargets', paired);
+    } on PlatformException catch (error) {
+      debugPrint('Could not update sharing shortcuts: ${error.message}');
+    } on MissingPluginException {
+      // The shortcut publisher lives in the Android activity.
+    }
+  }
+
+  List<LanPeer> get devices => [
+    ...online,
+    for (final entry in paired.entries)
+      if (!isOnline(entry.key))
+        _known[entry.key] ??
+            LanPeer(
+              entry.key,
+              entry.value,
+              null,
+              DateTime.fromMillisecondsSinceEpoch(0),
+            ),
+  ];
+
+  String? get _platform =>
+      Platform.isAndroid
+          ? 'android'
+          : Platform.isWindows
+          ? 'windows'
+          : null;
+  String? _knownPlatform(Object? value) =>
+      value == 'android' || value == 'windows' ? value as String : null;
 
   void start() {
     _active = true;
@@ -86,9 +137,30 @@ class LanPresence extends ChangeNotifier {
               name: saved[0],
               key: saved[1],
             );
+            final id = key.substring(_pairPrefix.length);
+            final info = prefs.getStringList('$_peerInfoPrefix$id');
+            if (info?.length == 2) {
+              final uri = Uri.tryParse(info![0]);
+              final address =
+                  uri != null &&
+                          uri.scheme == 'http' &&
+                          InternetAddress.tryParse(uri.host)?.type ==
+                              InternetAddressType.IPv4 &&
+                          uri.hasPort
+                      ? uri
+                      : null;
+              _known[id] = LanPeer(
+                id,
+                saved[0],
+                address,
+                DateTime.fromMillisecondsSinceEpoch(0),
+                platform: _knownPlatform(info[1]),
+              );
+            }
           }
         }
         _prefs = prefs;
+        unawaited(_publishShareTargets());
       }
       if (!_active) return;
       server = await shelf_io.serve(_handle, InternetAddress.anyIPv4, 0);
@@ -165,6 +237,11 @@ class LanPresence extends ChangeNotifier {
     }
     if (_socket != socket) return;
     final announcement = _announcement(server.port);
+    final platform = _platform;
+    final extended =
+        platform == null
+            ? null
+            : _announcement(server.port, platform: platform);
     final probe = utf8.encode(jsonEncode([_protocol, _probe, _id]));
     for (final address in {
       if (broadcast != null) broadcast,
@@ -173,6 +250,7 @@ class LanPresence extends ChangeNotifier {
       try {
         final destination = InternetAddress(address);
         socket.send(announcement, destination, _port);
+        if (extended != null) socket.send(extended, destination, _port);
         socket.send(probe, destination, _port);
       } on SocketException {
         // Connectivity can change while the app is open.
@@ -182,8 +260,9 @@ class LanPresence extends ChangeNotifier {
     }
   }
 
-  List<int> _announcement(int port) =>
-      utf8.encode(jsonEncode([_protocol, _id, _name, port]));
+  List<int> _announcement(int port, {String? platform}) => utf8.encode(
+    jsonEncode([_protocol, _id, _name, port, if (platform != null) platform]),
+  );
 
   void _observe(Datagram packet) {
     if (packet.data.length > 512) return;
@@ -204,13 +283,25 @@ class LanPresence extends ChangeNotifier {
               packet.address,
               packet.port,
             );
+            final platform = _platform;
+            if (platform != null) {
+              socket.send(
+                _announcement(server.port, platform: platform),
+                packet.address,
+                packet.port,
+              );
+            }
           } on SocketException {
             // The sender may have left the network.
           }
         }
         return;
       }
-      if (data case [String protocol, String id, String name, int port]
+      if (data is! List || (data.length != 4 && data.length != 5)) return;
+      final advertisedPlatform =
+          data.length == 5 ? _knownPlatform(data[4]) : null;
+      if (data.take(4).toList()
+          case [String protocol, String id, String name, int port]
           when protocol == _protocol &&
               id != _id &&
               _keyPattern.hasMatch(id) &&
@@ -224,13 +315,46 @@ class LanPresence extends ChangeNotifier {
           port: port,
         );
         final previous = _online[id];
-        _online[id] = LanPeer(id, name, address, DateTime.now());
-        if (previous?.name != name || previous?.address != address) {
+        final platform =
+            advertisedPlatform ?? previous?.platform ?? _known[id]?.platform;
+        final peer = LanPeer(
+          id,
+          name,
+          address,
+          DateTime.now(),
+          platform: platform,
+        );
+        _online[id] = peer;
+        if (isPaired(id)) _remember(peer);
+        if (previous?.name != name ||
+            previous?.address != address ||
+            previous?.platform != platform) {
           notifyListeners();
         }
       }
     } on FormatException {
       // Ignore traffic from other applications on the discovery port.
+    }
+  }
+
+  void _remember(LanPeer peer) {
+    final previous = _known[peer.id];
+    _known[peer.id] = peer;
+    if (previous?.address == peer.address &&
+        previous?.platform == peer.platform) {
+      return;
+    }
+    unawaited(_writePeerInfo(peer));
+  }
+
+  Future<void> _writePeerInfo(LanPeer peer) async {
+    try {
+      await _prefs!.setStringList('$_peerInfoPrefix${peer.id}', [
+        peer.address?.toString() ?? '',
+        peer.platform ?? '',
+      ]);
+    } catch (_) {
+      debugPrint('Could not save device discovery information');
     }
   }
 
@@ -247,6 +371,8 @@ class LanPresence extends ChangeNotifier {
       throw StateError('Could not save pairing');
     }
     _paired[id] = (name: name, key: key);
+    unawaited(_publishShareTargets());
+    if (_online[id] case final peer?) _remember(peer);
     notifyListeners();
   }
 
@@ -257,6 +383,9 @@ class LanPresence extends ChangeNotifier {
         throw StateError('Could not remove pairing');
       }
       _paired.remove(id);
+      unawaited(_publishShareTargets());
+      _known.remove(id);
+      await _prefs!.remove('$_peerInfoPrefix$id');
       notifyListeners();
     } finally {
       _pairing.remove(id);
@@ -265,18 +394,20 @@ class LanPresence extends ChangeNotifier {
 
   Future<void> pair(String id, String code) async {
     final peer = _online[id];
-    if (peer == null || !_pairing.add(id)) {
+    final address = peer?.address;
+    if (peer == null || address == null || !_pairing.add(id)) {
       throw StateError('Device unavailable');
     }
     final dio = _controlClient();
     try {
       final response = await dio.post<String>(
-        peer.address.replace(path: '/lan/pair').toString(),
+        address.replace(path: '/lan/pair').toString(),
         options: Options(
           headers: {
             'x-ezshare-device': _id,
             'x-ezshare-target': id,
             'x-ezshare-name': base64Url.encode(utf8.encode(_name)),
+            if (_platform case final platform?) 'x-ezshare-platform': platform,
             'x-ezshare-pairing-code': code,
           },
         ),
@@ -292,10 +423,10 @@ class LanPresence extends ChangeNotifier {
     }
   }
 
-  Dio _controlClient() => Dio(
+  Dio _controlClient({bool quick = false}) => Dio(
     BaseOptions(
-      connectTimeout: const Duration(seconds: 4),
-      receiveTimeout: const Duration(seconds: 5),
+      connectTimeout: Duration(milliseconds: quick ? 900 : 4000),
+      receiveTimeout: Duration(milliseconds: quick ? 1100 : 5000),
       followRedirects: false,
       responseType: ResponseType.plain,
     ),
@@ -326,47 +457,89 @@ class LanPresence extends ChangeNotifier {
     CancelToken cancellation,
   ) async {
     final id = selected.id;
-    final peer = _online[id] ?? selected;
     final key = _paired[id]?.key;
     if (key == null) throw StateError('Pair with this device again');
-    final dio = _controlClient();
-    try {
-      final challenge = createSessionKey();
-      final headers = {
-        'x-ezshare-device': _id,
-        'x-ezshare-target': id,
-        'x-ezshare-nonce': challenge,
-      };
-      final response = await dio.post<String>(
-        peer.address.replace(path: '/lan/verify').toString(),
-        cancelToken: cancellation,
-        options: Options(
-          headers: {
-            ...headers,
-            'x-ezshare-proof': _proof(key, 'verify', _id, id, challenge),
-          },
-        ),
-      );
-      final parts = response.data?.split('.');
-      if (parts == null ||
-          parts.length != 2 ||
-          !_keyPattern.hasMatch(parts[0])) {
-        throw StateError('Invalid receiver response');
+    final elapsed = Stopwatch()..start();
+    const timeout = Duration(seconds: 6);
+    unawaited(_announce());
+    while (elapsed.elapsed < timeout && !cancellation.isCancelled) {
+      final address =
+          _online[id]?.address ?? _known[id]?.address ?? selected.address;
+      if (address != null) {
+        final dio = _controlClient(quick: true);
+        try {
+          return await _verify(
+            address,
+            id,
+            key,
+            dio,
+            cancellation,
+          ).timeout(timeout - elapsed.elapsed);
+        } on DioException catch (error) {
+          if (cancellation.isCancelled) rethrow;
+          if (error.response?.statusCode == 403) {
+            throw StateError('Pair with this device again');
+          }
+        } on TimeoutException {
+          break;
+        } finally {
+          dio.close(force: true);
+        }
       }
-      final exchange = '$challenge/${parts[0]}';
-      if (!_matches(_proof(key, 'receiver', _id, id, exchange), parts[1])) {
-        throw StateError('Could not verify receiver');
-      }
-      return (
-        url: peer.address.replace(path: '/lan/upload'),
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    throw StateError(
+      'Could not reach ${selected.name}. Check that EZShare is online.',
+    );
+  }
+
+  Future<({Uri url, Map<String, String> headers})> _verify(
+    Uri address,
+    String id,
+    String key,
+    Dio dio,
+    CancelToken cancellation,
+  ) async {
+    final challenge = createSessionKey();
+    final headers = {
+      'x-ezshare-device': _id,
+      'x-ezshare-target': id,
+      'x-ezshare-nonce': challenge,
+    };
+    final response = await dio.post<String>(
+      address.replace(path: '/lan/verify').toString(),
+      cancelToken: cancellation,
+      options: Options(
         headers: {
           ...headers,
-          'x-ezshare-proof': _proof(key, 'upload', _id, id, exchange),
+          'x-ezshare-proof': _proof(key, 'verify', _id, id, challenge),
         },
-      );
-    } finally {
-      dio.close(force: true);
+      ),
+    );
+    final parts = response.data?.split('.');
+    if (parts == null || parts.length != 2 || !_keyPattern.hasMatch(parts[0])) {
+      throw StateError('Invalid receiver response');
     }
+    final exchange = '$challenge/${parts[0]}';
+    if (!_matches(_proof(key, 'receiver', _id, id, exchange), parts[1])) {
+      throw StateError('Could not verify receiver');
+    }
+    final senderName = base64Url.encode(utf8.encode(_name));
+    return (
+      url: address.replace(path: '/lan/upload'),
+      headers: {
+        ...headers,
+        'x-ezshare-proof': _proof(key, 'upload', _id, id, exchange),
+        'x-ezshare-sender-name': senderName,
+        'x-ezshare-sender-name-proof': _proof(
+          key,
+          'sender-name',
+          _id,
+          id,
+          '$exchange/$senderName',
+        ),
+      },
+    );
   }
 
   final _challenges = <String, ({String value, DateTime expires})>{};
@@ -406,7 +579,10 @@ class LanPresence extends ChangeNotifier {
         '$value.${_proof(key, 'receiver', sender, _id, '$nonce/$value')}',
       );
     }
-    if (request.url.path != 'lan/upload') return Response.notFound('Not found');
+    final folderTransfer = request.url.path == 'lan/folder';
+    if (!folderTransfer && request.url.path != 'lan/upload') {
+      return Response.notFound('Not found');
+    }
     final challenge = _challenges[requestId];
     if (challenge == null ||
         now.isAfter(challenge.expires) ||
@@ -419,15 +595,49 @@ class LanPresence extends ChangeNotifier {
     _challenges.remove(requestId);
     _used[requestId] = challenge.expires;
     try {
+      final folderName =
+          folderTransfer
+              ? decodeFolderName(request.headers['x-ezshare-folder'] ?? '')
+              : null;
+      if (folderTransfer &&
+          (folderName == null || !isFolderComponent(folderName))) {
+        return Response(400, body: 'Invalid folder name');
+      }
       final storage = await TransferDirectory.openInbox();
+      final encodedName = request.headers['x-ezshare-sender-name'];
+      var senderName = _paired[sender]?.name ?? 'Unknown sender';
+      if (encodedName != null &&
+          encodedName.length <= 256 &&
+          _matches(
+            _proof(
+              key,
+              'sender-name',
+              sender,
+              _id,
+              '$nonce/${challenge.value}/$encodedName',
+            ),
+            request.headers['x-ezshare-sender-name-proof'],
+          )) {
+        try {
+          final name = utf8.decode(base64Url.decode(encodedName)).trim();
+          if (name.isNotEmpty && name.runes.length <= 48) senderName = name;
+        } on FormatException {
+          // Use the stored pairing name if the optional name is malformed.
+        }
+      }
+      final folder = await storage.createSenderFolder(senderName);
       final notifications = IncomingTransferNotifications();
       return await storage.upload(
         request,
+        path: folder,
+        folderName: folderName,
         onStarted: notifications.started,
         onProgress: notifications.progress,
         onFinished: (name, completed) {
           notifications.finished(name, completed);
-          if (completed) FileReceiveService.instance.notifyFileReceived(name);
+          if (completed && !folderTransfer) {
+            FileReceiveService.instance.notifyFileReceived('$folder/$name');
+          }
         },
       );
     } on FileSystemException {
@@ -460,6 +670,19 @@ class LanPresence extends ChangeNotifier {
       if (name.isEmpty || name.runes.length > 48) return Response(400);
       final key = createSessionKey();
       await _savePeer(sender, name, key);
+      final platform = _knownPlatform(request.headers['x-ezshare-platform']);
+      if (platform != null && _known[sender]?.platform == null) {
+        _remember(
+          LanPeer(
+            sender,
+            name,
+            _known[sender]?.address,
+            DateTime.now(),
+            platform: platform,
+          ),
+        );
+        notifyListeners();
+      }
       return Response.ok(key, headers: {'cache-control': 'no-store'});
     } on FormatException {
       return Response(400);

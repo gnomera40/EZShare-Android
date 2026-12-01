@@ -7,6 +7,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../services/lan_presence.dart';
 import '../services/background_nearby.dart';
+import '../services/transfer_notifications.dart';
 import 'receive_page.dart';
 import 'send_page.dart';
 
@@ -50,6 +51,39 @@ class NearbyPage extends StatelessWidget {
     }
   }
 
+  Future<void> _connectManually(BuildContext context) async {
+    final page = await showModalBottomSheet<Widget>(
+      context: context,
+      builder:
+          (context) => SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.qr_code_scanner),
+                  title: const Text('Send with QR or link'),
+                  onTap:
+                      () => Navigator.pop(
+                        context,
+                        const SendPage(manualOnly: true),
+                      ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.qr_code),
+                  title: const Text('Receive with QR or link'),
+                  onTap: () => Navigator.pop(context, const ReceivePage()),
+                ),
+              ],
+            ),
+          ),
+    );
+    if (page == null || !context.mounted) return;
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(builder: (_) => page),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final lan = LanPresence.instance;
@@ -57,10 +91,7 @@ class NearbyPage extends StatelessWidget {
     return ListenableBuilder(
       listenable: Listenable.merge([lan, background]),
       builder: (context, _) {
-        final online = lan.online;
-        final offline =
-            lan.paired
-              ..removeWhere((id, _) => online.any((peer) => peer.id == id));
+        final devices = lan.devices;
         return ListView(
           padding: const EdgeInsets.all(20),
           children: [
@@ -116,13 +147,23 @@ class NearbyPage extends StatelessWidget {
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.folder_open),
               title: const Text('Received files'),
-              onTap:
-                  () => Navigator.push<void>(
+              onTap: () async {
+                if (!await TransferNotifications.openInboxInFiles() &&
+                    context.mounted) {
+                  await Navigator.push<void>(
                     context,
                     MaterialPageRoute(
                       builder: (_) => const ReceivePage(inboxOnly: true),
                     ),
-                  ),
+                  );
+                }
+              },
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.qr_code_scanner),
+              title: const Text('Connect manually'),
+              onTap: () => _connectManually(context),
             ),
             if (lan.error case final error?)
               ListTile(
@@ -154,18 +195,24 @@ class NearbyPage extends StatelessWidget {
                 ),
               ),
             const Divider(height: 32),
-            if (online.isEmpty)
+            if (devices.isEmpty)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 12),
                 child: Text('No devices found on this network yet.'),
               ),
-            for (final peer in online)
+            for (final peer in devices)
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.devices),
+                leading: Icon(switch (peer.platform) {
+                  'android' => Icons.phone_android,
+                  'windows' => Icons.desktop_windows,
+                  _ => Icons.devices,
+                }),
                 title: Text(peer.name),
                 subtitle: Text(
-                  '${lan.isPaired(peer.id) ? 'Paired · ' : ''}Online · ${peer.address.host}',
+                  '${peer.platformLabel} · '
+                  '${lan.isPaired(peer.id) ? 'Paired' : 'Unpaired'} · '
+                  '${lan.isOnline(peer.id) ? 'Online' : 'Offline'}',
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -185,17 +232,33 @@ class NearbyPage extends StatelessWidget {
                         onSelected: (action) {
                           if (action == 'pair') {
                             _pair(context, peer);
+                          } else if (action == 'folder') {
+                            Navigator.push<void>(
+                              context,
+                              MaterialPageRoute(
+                                builder:
+                                    (_) => SendPage(
+                                      nearbyPeer: peer,
+                                      folderOnly: true,
+                                    ),
+                              ),
+                            );
                           } else {
                             _forget(context, peer.id);
                           }
                         },
                         itemBuilder:
-                            (_) => const [
-                              PopupMenuItem(
-                                value: 'pair',
-                                child: Text('Pair again'),
+                            (_) => [
+                              const PopupMenuItem(
+                                value: 'folder',
+                                child: Text('Send folder'),
                               ),
-                              PopupMenuItem(
+                              if (lan.isOnline(peer.id))
+                                const PopupMenuItem(
+                                  value: 'pair',
+                                  child: Text('Pair again'),
+                                ),
+                              const PopupMenuItem(
                                 value: 'forget',
                                 child: Text('Forget device'),
                               ),
@@ -207,18 +270,6 @@ class NearbyPage extends StatelessWidget {
                         child: const Text('Pair'),
                       ),
                   ],
-                ),
-              ),
-            for (final entry in offline.entries)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.devices),
-                title: Text(entry.value),
-                subtitle: const Text('Paired · Offline'),
-                trailing: IconButton(
-                  tooltip: 'Forget device',
-                  onPressed: () => _forget(context, entry.key),
-                  icon: const Icon(Icons.link_off),
                 ),
               ),
           ],

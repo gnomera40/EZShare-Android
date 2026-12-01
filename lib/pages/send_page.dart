@@ -1,24 +1,33 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:ezshare/services/transfer_directory.dart';
 import 'package:ezshare/services/lan_presence.dart';
 import 'package:ezshare/services/transfer_notifications.dart';
+import 'package:ezshare/services/cached_share.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:dio/dio.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import 'package:path/path.dart' as p;
 
 class SendPage extends StatefulWidget {
   final List<SharedMediaFile>? initialSharedFiles;
   final LanPeer? nearbyPeer;
   final List<String>? nearbySharedPaths;
+  final bool manualOnly;
+  final bool folderOnly;
+  final bool directShare;
 
   const SendPage({
     super.key,
     this.initialSharedFiles,
     this.nearbyPeer,
     this.nearbySharedPaths,
+    this.manualOnly = false,
+    this.folderOnly = false,
+    this.directShare = false,
   });
 
   @override
@@ -32,6 +41,7 @@ class _SendPageState extends State<SendPage> {
   List<PlatformFile> _selectedFiles = [];
   bool _isSending = false;
   bool _sharedFilesSent = false;
+  bool _directShareStarted = false;
   final _sentSharedPaths = <String>{};
   Map<String, double> _uploadProgress = {};
   bool get _isNearbyShare => widget.nearbySharedPaths != null;
@@ -51,6 +61,11 @@ class _SendPageState extends State<SendPage> {
                 ),
               )
               .toList();
+      if (widget.directShare && _selectedFiles.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_sendFiles());
+        });
+      }
       return;
     }
 
@@ -74,20 +89,9 @@ class _SendPageState extends State<SendPage> {
   void dispose() {
     _sendCancellation?.cancel();
     if (widget.nearbySharedPaths case final paths?) {
-      for (final path in paths) {
-        unawaited(_deleteNearbyShare(File(path)));
-      }
+      unawaited(deleteCachedShare(paths));
     }
     super.dispose();
-  }
-
-  Future<void> _deleteNearbyShare(File file) async {
-    try {
-      await file.delete();
-      await file.parent.delete();
-    } on FileSystemException {
-      // Android may have already reclaimed the cached share.
-    }
   }
 
   Widget _nearbyShareRecipients() {
@@ -99,7 +103,7 @@ class _SendPageState extends State<SendPage> {
       listenable: lan,
       builder: (context, _) {
         final peers =
-            lan.online.where((peer) => lan.isPaired(peer.id)).toList();
+            lan.devices.where((peer) => lan.isPaired(peer.id)).toList();
         if (peers.isEmpty) {
           return Text(
             lan.error ??
@@ -121,7 +125,9 @@ class _SendPageState extends State<SendPage> {
                     ListTile(
                       leading: const Icon(Icons.devices),
                       title: Text(peer.name),
-                      subtitle: Text(peer.address.host),
+                      subtitle: Text(
+                        '${peer.platformLabel} · ${lan.isOnline(peer.id) ? 'Online' : 'Offline'}',
+                      ),
                       trailing: const Icon(Icons.send),
                       onTap: () {
                         if (_isSending) return;
@@ -144,7 +150,26 @@ class _SendPageState extends State<SendPage> {
   Future<void> _startFlow() async {
     // Only pick files if we have none from share intent
     if (_selectedFiles.isEmpty) {
-      await _pickFiles();
+      if (widget.folderOnly) {
+        try {
+          final path = await FilePicker.platform.getDirectoryPath();
+          if (path != null && mounted) {
+            setState(() {
+              _selectedFiles = [
+                PlatformFile(name: p.basename(path), path: path, size: 0),
+              ];
+            });
+          }
+        } on Exception {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Could not open folder picker')),
+            );
+          }
+        }
+      } else {
+        await _pickFiles();
+      }
 
       if (!mounted || _selectedFiles.isEmpty) {
         // User canceled picking files, just return
@@ -152,9 +177,10 @@ class _SendPageState extends State<SendPage> {
       }
     }
 
-    if (_receiver == null && _nearbyPeer == null) {
+    if (!widget.manualOnly && _receiver == null && _nearbyPeer == null) {
       final lan = LanPresence.instance;
-      final paired = lan.online.where((peer) => lan.isPaired(peer.id)).toList();
+      final paired =
+          lan.devices.where((peer) => lan.isPaired(peer.id)).toList();
       if (paired.isNotEmpty) {
         final destination = await showDialog<({LanPeer? peer})>(
           context: context,
@@ -165,7 +191,10 @@ class _SendPageState extends State<SendPage> {
                   for (final peer in paired)
                     SimpleDialogOption(
                       onPressed: () => Navigator.pop(context, (peer: peer)),
-                      child: Text('${peer.name} · ${peer.address.host}'),
+                      child: Text(
+                        '${peer.name} · ${peer.platformLabel} · '
+                        '${lan.isOnline(peer.id) ? 'Online' : 'Offline'}',
+                      ),
                     ),
                   SimpleDialogOption(
                     onPressed: () => Navigator.pop(context, (peer: null)),
@@ -217,12 +246,15 @@ class _SendPageState extends State<SendPage> {
   }
 
   Future<void> _sendFiles() async {
-    if ((_receiver == null && _nearbyPeer == null) || _selectedFiles.isEmpty) {
+    if (_isSending ||
+        (_receiver == null && _nearbyPeer == null) ||
+        _selectedFiles.isEmpty) {
       return;
     }
 
     setState(() {
       _isSending = true;
+      _directShareStarted = widget.directShare;
       _uploadProgress = {
         for (final file in _selectedFiles)
           if (_sentSharedPaths.contains(file.path)) file.name: 1.0,
@@ -246,9 +278,15 @@ class _SendPageState extends State<SendPage> {
 
         final fileName = file.name;
 
-        final formData = FormData.fromMap({
-          'file': await MultipartFile.fromFile(filePath, filename: fileName),
-        });
+        final formData =
+            widget.folderOnly
+                ? await _folderBody(filePath, fileName, cancellation)
+                : FormData.fromMap({
+                  'file': await MultipartFile.fromFile(
+                    filePath,
+                    filename: fileName,
+                  ),
+                });
 
         final peer = _nearbyPeer;
         final destination =
@@ -259,8 +297,17 @@ class _SendPageState extends State<SendPage> {
             destination?.url ??
             _receiver!.replace(path: '${_receiver!.path}/upload');
         await dio.post(
-          uploadUrl.toString(),
-          options: Options(headers: destination?.headers),
+          (widget.folderOnly
+                  ? uploadUrl.replace(path: '/lan/folder')
+                  : uploadUrl)
+              .toString(),
+          options: Options(
+            headers: {
+              ...?destination?.headers,
+              if (widget.folderOnly)
+                'x-ezshare-folder': base64Url.encode(utf8.encode(fileName)),
+            },
+          ),
           cancelToken: cancellation,
           data: formData,
           onSendProgress: (sent, total) {
@@ -281,7 +328,11 @@ class _SendPageState extends State<SendPage> {
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('All files sent successfully!')),
+        SnackBar(
+          content: Text(
+            widget.folderOnly ? 'Folder sent' : 'All files sent successfully!',
+          ),
+        ),
       );
       if (_isNearbyShare) setState(() => _sharedFilesSent = true);
     } catch (error) {
@@ -290,7 +341,11 @@ class _SendPageState extends State<SendPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              message is String && message.isNotEmpty
+              widget.folderOnly &&
+                      error is DioException &&
+                      error.response?.statusCode == 404
+                  ? 'Update EZShare on the receiving device to transfer folders.'
+                  : message is String && message.isNotEmpty
                   ? message
                   : error is StateError
                   ? error.message
@@ -307,6 +362,45 @@ class _SendPageState extends State<SendPage> {
     }
   }
 
+  Future<FormData> _folderBody(
+    String path,
+    String name,
+    CancelToken cancellation,
+  ) async {
+    if (!isFolderComponent(name)) throw StateError('Unsupported folder name');
+    final form = FormData();
+    form.fields.add(const MapEntry('root', ''));
+    await for (final entry in Directory(
+      path,
+    ).list(recursive: true, followLinks: false)) {
+      if (cancellation.isCancelled) throw cancellation.cancelError!;
+      final components = p.split(p.relative(entry.path, from: path));
+      if (components.length > 128 || !components.every(isFolderComponent)) {
+        throw StateError('Folder contains an unsupported name');
+      }
+      final encoded = base64Url.encode(utf8.encode(components.join('/')));
+      if (encoded.length > 8192) throw StateError('Folder nesting is too deep');
+      if (entry is Directory) {
+        form.files.add(
+          MapEntry(
+            'directory',
+            MultipartFile.fromBytes(const [], filename: encoded),
+          ),
+        );
+      } else if (entry is File) {
+        form.files.add(
+          MapEntry(
+            'file',
+            await MultipartFile.fromFile(entry.path, filename: encoded),
+          ),
+        );
+      } else {
+        throw StateError('Linked files and folders cannot be transferred');
+      }
+    }
+    return form;
+  }
+
   Widget _buildUploadProgress(String fileName) {
     final progress = _uploadProgress[fileName] ?? 0.0;
     return LinearProgressIndicator(
@@ -320,7 +414,13 @@ class _SendPageState extends State<SendPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(_isNearbyShare ? 'Send to Nearby' : 'Send Files'),
+        title: Text(
+          widget.folderOnly
+              ? 'Send folder'
+              : _isNearbyShare
+              ? 'Send to Nearby'
+              : 'Send Files',
+        ),
         backgroundColor: Colors.black,
         foregroundColor: const Color(0xFFed8627),
         actions: [
@@ -345,8 +445,21 @@ class _SendPageState extends State<SendPage> {
         padding: const EdgeInsets.all(20),
         child: Column(
           children: [
-            if (_isNearbyShare && !_isSending && !_sharedFilesSent)
+            if (widget.folderOnly && _selectedFiles.isEmpty && !_isSending)
+              TextButton(
+                onPressed: _startFlow,
+                child: const Text('Choose folder'),
+              ),
+            if (_isNearbyShare &&
+                !widget.directShare &&
+                !_isSending &&
+                !_sharedFilesSent)
               _nearbyShareRecipients(),
+            if (_directShareStarted &&
+                !_isSending &&
+                !_sharedFilesSent &&
+                _selectedFiles.isNotEmpty)
+              FilledButton(onPressed: _sendFiles, child: const Text('Retry')),
             if (_receiver != null || _nearbyPeer != null)
               Text(
                 'Receiver: ${_nearbyPeer?.name ?? _receiver!.authority}',
@@ -362,7 +475,11 @@ class _SendPageState extends State<SendPage> {
                   _selectedFiles.isEmpty
                       ? Center(
                         child: Text(
-                          _isSending ? 'Sending files...' : 'No files selected',
+                          _isSending
+                              ? 'Sending files...'
+                              : widget.directShare
+                              ? 'Could not open the shared files'
+                              : 'No files selected',
                           style: const TextStyle(
                             color: Colors.white70,
                             fontSize: 16,
@@ -374,8 +491,10 @@ class _SendPageState extends State<SendPage> {
                         itemBuilder: (context, index) {
                           final file = _selectedFiles[index];
                           return ListTile(
-                            leading: const Icon(
-                              Icons.insert_drive_file,
+                            leading: Icon(
+                              widget.folderOnly
+                                  ? Icons.folder
+                                  : Icons.insert_drive_file,
                               color: Color(0xFFed8627),
                             ),
                             title: Text(

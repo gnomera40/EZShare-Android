@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -10,7 +11,7 @@ use std::{
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State, multipart::Field},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -33,7 +34,7 @@ const DISCOVERY_PORT: u16 = 45723;
 const PROTOCOL: &str = "ezshare-lan-1";
 const PROBE: &str = "discover";
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(45);
-const PAIRING_LIFETIME: Duration = Duration::from_secs(120);
+pub(crate) const PAIRING_LIFETIME: Duration = Duration::from_secs(120);
 const TRANSFER_IDLE: Duration = Duration::from_secs(30);
 type Reply = (StatusCode, String);
 
@@ -41,6 +42,17 @@ type Reply = (StatusCode, String);
 struct Peer {
     name: String,
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platform: Option<DevicePlatform>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DevicePlatform {
+    Android,
+    Windows,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,8 +88,20 @@ struct Sessions {
 pub struct NearbyPeer {
     pub id: String,
     pub name: String,
-    pub address: SocketAddr,
+    pub address: Option<SocketAddr>,
     pub paired: bool,
+    pub online: bool,
+    pub platform: Option<DevicePlatform>,
+}
+
+impl NearbyPeer {
+    pub fn platform_label(&self) -> &'static str {
+        match self.platform {
+            Some(DevicePlatform::Android) => "Android",
+            Some(DevicePlatform::Windows) => "Windows",
+            None => "Unknown platform",
+        }
+    }
 }
 
 pub struct Receipt {
@@ -207,9 +231,25 @@ impl Receiver {
                 peer
             })
             .collect();
+        peers.extend(
+            sessions
+                .settings
+                .peers
+                .iter()
+                .filter(|(id, _)| !nearby.contains_key(*id))
+                .map(|(id, saved)| NearbyPeer {
+                    id: id.clone(),
+                    name: saved.name.clone(),
+                    address: saved.address,
+                    paired: true,
+                    online: false,
+                    platform: saved.platform,
+                }),
+        );
         peers.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
+            b.online
+                .cmp(&a.online)
+                .then(a.name.cmp(&b.name))
                 .then(a.address.cmp(&b.address))
                 .then(a.id.cmp(&b.id))
         });
@@ -221,10 +261,20 @@ impl Receiver {
     }
 
     fn observe(&self, packet: &[u8], mut address: SocketAddr) {
-        let Ok((protocol, id, name, port)) =
-            serde_json::from_slice::<(String, String, String, u16)>(packet)
-        else {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Beacon {
+            Extended(String, String, String, u16, DevicePlatform),
+            Legacy(String, String, String, u16),
+        }
+        let Ok(beacon) = serde_json::from_slice::<Beacon>(packet) else {
             return;
+        };
+        let (protocol, id, name, port, advertised) = match beacon {
+            Beacon::Extended(protocol, id, name, port, platform) => {
+                (protocol, id, name, port, Some(platform))
+            }
+            Beacon::Legacy(protocol, id, name, port) => (protocol, id, name, port, None),
         };
         if protocol != PROTOCOL
             || id == self.id
@@ -241,11 +291,25 @@ impl Receiver {
             .collect();
         address.set_port(port);
         let mut nearby = self.nearby.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
         if nearby.len() >= 256 && !nearby.contains_key(&id) {
             nearby.retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(10));
-            if nearby.len() >= 256 {
+            if nearby.len() >= 256 && !sessions.settings.peers.contains_key(&id) {
                 return;
             }
+        }
+        let saved = sessions.settings.peers.get_mut(&id);
+        let platform = advertised
+            .or_else(|| nearby.get(&id).and_then(|(peer, _)| peer.platform))
+            .or_else(|| saved.as_ref().and_then(|peer| peer.platform));
+        let mut changed = false;
+        if let Some(saved) = saved
+            && (saved.address != Some(address) || saved.platform != platform || saved.name != name)
+        {
+            saved.address = Some(address);
+            saved.platform = platform;
+            saved.name.clone_from(&name);
+            changed = true;
         }
         nearby.insert(
             id.clone(),
@@ -253,12 +317,18 @@ impl Receiver {
                 NearbyPeer {
                     id,
                     name,
-                    address,
+                    address: Some(address),
                     paired: false,
+                    online: true,
+                    platform,
                 },
                 Instant::now(),
             ),
         );
+        drop(nearby);
+        if changed {
+            let _ = save(&self.settings_path, &sessions.settings);
+        }
     }
 
     fn is_discovery_probe(&self, packet: &[u8]) -> bool {
@@ -295,6 +365,8 @@ impl Receiver {
                 Peer {
                     name: peer.name.clone(),
                     key,
+                    address: peer.address,
+                    platform: peer.platform,
                 },
             )?;
         }
@@ -339,6 +411,12 @@ impl Receiver {
     }
 
     fn pair(&self, sender: &str, headers: &HeaderMap) -> Reply {
+        let detected = self
+            .nearby
+            .lock()
+            .unwrap()
+            .get(sender)
+            .map(|(peer, _)| peer.clone());
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.outgoing_pairing.contains(sender) {
             return reply(StatusCode::CONFLICT, "Pairing already in progress");
@@ -377,6 +455,14 @@ impl Receiver {
                 Peer {
                     name,
                     key: key.clone(),
+                    address: detected.as_ref().and_then(|peer| peer.address),
+                    platform: detected.and_then(|peer| peer.platform).or_else(|| {
+                        match header(headers, "x-ezshare-platform") {
+                            Some("android") => Some(DevicePlatform::Android),
+                            Some("windows") => Some(DevicePlatform::Windows),
+                            _ => None,
+                        }
+                    }),
                 },
             )
             .is_err()
@@ -515,6 +601,7 @@ impl Receiver {
             .route("/lan/pair", post(pair))
             .route("/lan/verify", post(verify))
             .route("/lan/upload", post(upload))
+            .route("/lan/folder", post(upload_folder))
             .layer(DefaultBodyLimit::disable())
             .with_state(self)
     }
@@ -543,8 +630,12 @@ async fn discover(udp: tokio::net::UdpSocket, port: u16, receiver: &Receiver) {
         .expect("discovery probe contains only strings");
     let mut replies = 0;
     let announcement = || {
-        serde_json::to_vec(&(PROTOCOL, &receiver.id, receiver.name(), port))
-            .expect("discovery announcement contains only strings and a port")
+        let name = receiver.name();
+        [
+            serde_json::to_vec(&(PROTOCOL, &receiver.id, &name, port)).unwrap(),
+            serde_json::to_vec(&(PROTOCOL, &receiver.id, &name, port, DevicePlatform::Windows))
+                .unwrap(),
+        ]
     };
     loop {
         tokio::select! {
@@ -554,7 +645,9 @@ async fn discover(udp: tokio::net::UdpSocket, port: u16, receiver: &Receiver) {
                     if receiver.is_discovery_probe(received) {
                         if replies < 32 {
                             replies += 1;
-                            let _ = udp.send_to(&announcement(), address).await;
+                            for packet in announcement() {
+                                let _ = udp.send_to(&packet, address).await;
+                            }
                         }
                     } else {
                         receiver.observe(received, address);
@@ -594,12 +687,14 @@ fn update_broadcasts(broadcasts: &mut Vec<Ipv4Addr>) {
 async fn send_discovery(
     udp: &tokio::net::UdpSocket,
     broadcasts: &[Ipv4Addr],
-    packet: &[u8],
+    packets: &[Vec<u8>; 2],
     probe: &[u8],
 ) {
     for address in broadcasts {
         let destination = SocketAddr::from((*address, DISCOVERY_PORT));
-        let _ = udp.send_to(packet, destination).await;
+        for packet in packets {
+            let _ = udp.send_to(packet, destination).await;
+        }
         let _ = udp.send_to(probe, destination).await;
     }
 }
@@ -631,7 +726,10 @@ async fn upload(State(receiver): State<Arc<Receiver>>, request: Request) -> Repl
     let Ok(mut parts) = Multipart::from_request(request, &()).await else {
         return reply(StatusCode::BAD_REQUEST, "Expected multipart form data");
     };
-    let inbox = receiver.receive_folder();
+    let inbox = match sender_folder(&receiver.receive_folder(), &sender) {
+        Ok(inbox) => inbox,
+        Err(_) => return cannot_save(),
+    };
     match save_upload(&inbox, &mut parts, &receiver, &sender, length).await {
         Ok(name) => {
             let receipt = format!("From {sender} · {name}");
@@ -648,6 +746,186 @@ async fn upload(State(receiver): State<Arc<Receiver>>, request: Request) -> Repl
         }
         Err(err) => err,
     }
+}
+
+async fn upload_folder(State(receiver): State<Arc<Receiver>>, request: Request) -> Reply {
+    let sender = match receiver.authorize(request.headers(), true) {
+        Ok(sender) => sender,
+        Err(err) => return err,
+    };
+    let Some(name) = header(request.headers(), "x-ezshare-folder")
+        .and_then(decode_folder_path)
+        .filter(|name| safe_filename(name))
+    else {
+        return bad_upload();
+    };
+    let total = header(request.headers(), "content-length").and_then(|value| value.parse().ok());
+    let Ok(mut parts) = Multipart::from_request(request, &()).await else {
+        return bad_upload();
+    };
+    let result = receive_folder(&receiver, &sender, &name, total, &mut parts).await;
+    match result {
+        Ok(path) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let label = format!("From {sender} · {name}");
+            receiver
+                .transfers
+                .lock()
+                .unwrap()
+                .finish_receive(label.clone());
+            (receiver.received)(Receipt { path, label });
+            reply(StatusCode::OK, "Folder received")
+        }
+        Err(err) => err,
+    }
+}
+
+fn decode_folder_path(encoded: &str) -> Option<String> {
+    (encoded.len() <= 8192).then_some(())?;
+    String::from_utf8(URL_SAFE.decode(encoded).ok()?).ok()
+}
+
+async fn receive_folder(
+    receiver: &Receiver,
+    sender: &str,
+    name: &str,
+    total: Option<u64>,
+    parts: &mut Multipart,
+) -> Result<PathBuf, Reply> {
+    let inbox = sender_folder(&receiver.receive_folder(), sender).map_err(|_| cannot_save())?;
+    let stage = tempfile::Builder::new()
+        .prefix(".ezshare-upload-")
+        .tempdir_in(&inbox)
+        .map_err(|_| cannot_save())?;
+    let root = stage.path().join("folder");
+    fs::create_dir(&root).map_err(|_| cannot_save())?;
+    let gauge = receiver
+        .transfers
+        .lock()
+        .unwrap()
+        .receive(format!("From {sender} · {name}"), total);
+    let mut bytes = 0;
+    let mut root_seen = false;
+    while let Some(mut part) = time::timeout(TRANSFER_IDLE, parts.next_field())
+        .await
+        .map_err(|_| stalled())?
+        .map_err(|_| bad_upload())?
+    {
+        if !root_seen {
+            if part.name() != Some("root") {
+                return Err(bad_upload());
+            }
+            empty_folder_entry(&mut part).await?;
+            root_seen = true;
+            continue;
+        }
+        let relative = part
+            .file_name()
+            .and_then(decode_folder_path)
+            .ok_or_else(bad_upload)?;
+        let mut path = root.clone();
+        for component in relative.split('/') {
+            if !safe_filename(component) || component.encode_utf16().count() > 255 {
+                return Err(bad_upload());
+            }
+            path.push(component);
+        }
+        if relative.split('/').count() > 128 {
+            return Err(bad_upload());
+        }
+        match part.name() {
+            Some("directory") => {
+                fs::create_dir_all(&path).map_err(|_| cannot_save())?;
+                empty_folder_entry(&mut part).await?;
+            }
+            Some("file") => {
+                fs::create_dir_all(path.parent().unwrap()).map_err(|_| cannot_save())?;
+                let mut output = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .await
+                    .map_err(|_| cannot_save())?;
+                while let Some(chunk) = time::timeout(TRANSFER_IDLE, part.chunk())
+                    .await
+                    .map_err(|_| stalled())?
+                    .map_err(|_| bad_upload())?
+                {
+                    output.write_all(&chunk).await.map_err(|_| cannot_save())?;
+                    bytes += chunk.len() as u64;
+                    gauge.update(bytes, total);
+                }
+                output.flush().await.map_err(|_| cannot_save())?;
+            }
+            _ => return Err(bad_upload()),
+        }
+    }
+    if !root_seen {
+        return Err(bad_upload());
+    }
+    for copy in 1..=1000 {
+        let path = inbox.join(if copy == 1 {
+            name.to_owned()
+        } else {
+            let suffix = format!(" ({copy})");
+            format!("{}{suffix}", prefix_utf16(name, 255 - suffix.len()))
+        });
+        if fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        match fs::rename(&root, &path) {
+            Ok(()) => return Ok(path),
+            Err(_) if fs::symlink_metadata(&path).is_ok() => {}
+            Err(_) => return Err(cannot_save()),
+        }
+    }
+    Err(cannot_save())
+}
+
+async fn empty_folder_entry(part: &mut Field<'_>) -> Result<(), Reply> {
+    while let Some(bytes) = time::timeout(TRANSFER_IDLE, part.chunk())
+        .await
+        .map_err(|_| stalled())?
+        .map_err(|_| bad_upload())?
+    {
+        if !bytes.is_empty() {
+            return Err(bad_upload());
+        }
+    }
+    Ok(())
+}
+
+fn sender_folder(inbox: &Path, sender: &str) -> io::Result<PathBuf> {
+    let name: String = sender
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim_matches([' ', '.']);
+    let directory = inbox.join(if safe_filename(name) {
+        name.to_owned()
+    } else if name.is_empty() {
+        "Unknown sender".to_owned()
+    } else {
+        format!("Sender {name}")
+    });
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let metadata = fs::symlink_metadata(&directory)?;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("Sender folder unavailable"));
+    }
+    Ok(directory)
 }
 
 async fn save_upload(
@@ -705,7 +983,7 @@ async fn save_upload(
 
 fn save_copy(mut temp: NamedTempFile, inbox: &Path, name: &str) -> io::Result<String> {
     let mut candidate = name.to_owned();
-    for copy in 1usize.. {
+    for copy in 2usize.. {
         let destination = inbox.join(&candidate);
         match temp.persist_noclobber(&destination) {
             Ok(_) => return Ok(candidate),
@@ -722,17 +1000,13 @@ fn save_copy(mut temp: NamedTempFile, inbox: &Path, name: &str) -> io::Result<St
     unreachable!()
 }
 
-fn copy_name(name: &str, copy: usize) -> String {
+pub(crate) fn copy_name(name: &str, copy: usize) -> String {
     let path = Path::new(name);
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(name);
-    let suffix = if copy == 1 {
-        " - Copy".to_owned()
-    } else {
-        format!(" - Copy ({copy})")
-    };
+    let suffix = format!(" ({copy})");
     let budget = 255 - suffix.len();
     let extension = path
         .extension()
@@ -762,7 +1036,7 @@ fn prefix_utf16(text: &str, mut units: usize) -> &str {
     text
 }
 
-fn safe_filename(name: &str) -> bool {
+pub(crate) fn safe_filename(name: &str) -> bool {
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name
@@ -902,6 +1176,15 @@ mod tests {
         let packet =
             serde_json::to_vec(&(PROTOCOL, &second.id, second.name(), address.port())).unwrap();
         first.observe(&packet, (Ipv4Addr::LOCALHOST, DISCOVERY_PORT).into());
+        let extended = serde_json::to_vec(&(
+            PROTOCOL,
+            &second.id,
+            second.name(),
+            address.port(),
+            DevicePlatform::Windows,
+        ))
+        .unwrap();
+        first.observe(&extended, (Ipv4Addr::LOCALHOST, DISCOVERY_PORT).into());
 
         let (queue, jobs) = mpsc::channel(1);
         let active = first.clone();
@@ -923,6 +1206,11 @@ mod tests {
         assert_eq!(second.paired_count(), 1);
         let peer = first.nearby_peers().remove(0);
         assert!(peer.paired);
+        assert_eq!(peer.platform, Some(DevicePlatform::Windows));
+        let offline = open("First").nearby_peers().remove(0);
+        assert!(offline.paired && !offline.online);
+        assert_eq!(offline.platform, Some(DevicePlatform::Windows));
+        assert_eq!(offline.address, Some(address));
         first.set_name("First renamed").unwrap();
         assert_eq!(open("First").name(), "First renamed");
 
@@ -938,7 +1226,7 @@ mod tests {
         queue
             .send(Job {
                 action: Action::Send {
-                    peer,
+                    peer: peer.clone(),
                     files: files.to_vec(),
                 },
                 complete: Box::new(move |result| {
@@ -960,8 +1248,43 @@ mod tests {
         );
         for (path, payload) in files.iter().zip(&data) {
             assert_eq!(
-                fs::read(second.receive_folder().join(path.file_name().unwrap())).unwrap(),
+                fs::read(
+                    second
+                        .receive_folder()
+                        .join("First renamed")
+                        .join(path.file_name().unwrap())
+                )
+                .unwrap(),
                 *payload
+            );
+        }
+        let folder = root.path().join("Photos.v1");
+        fs::create_dir_all(folder.join("nested").join("empty")).unwrap();
+        fs::write(folder.join("nested").join("photo.txt"), b"folder file").unwrap();
+        for name in ["Photos.v1", "Photos.v1 (2)"] {
+            let (done, outcome) = oneshot::channel();
+            queue
+                .send(Job {
+                    action: Action::Send {
+                        peer: peer.clone(),
+                        files: vec![folder.clone()],
+                    },
+                    complete: Box::new(move |result| {
+                        let _ = done.send(result);
+                    }),
+                })
+                .await
+                .unwrap();
+            outcome.await.unwrap().unwrap();
+            let received = second
+                .receive_folder()
+                .join("First renamed")
+                .join(name)
+                .join("nested");
+            assert!(received.join("empty").is_dir());
+            assert_eq!(
+                fs::read(received.join("photo.txt")).unwrap(),
+                b"folder file"
             );
         }
         drop(queue);
@@ -994,8 +1317,8 @@ mod tests {
         let inbox = tempfile::tempdir().unwrap();
         fs::write(inbox.path().join("report.pdf"), b"original").unwrap();
         for (expected, content) in [
-            ("report - Copy.pdf", b"first".as_slice()),
-            ("report - Copy (2).pdf", b"second".as_slice()),
+            ("report (2).pdf", b"first".as_slice()),
+            ("report (3).pdf", b"second".as_slice()),
         ] {
             let mut temp = NamedTempFile::new_in(inbox.path()).unwrap();
             temp.write_all(content).unwrap();
@@ -1009,11 +1332,11 @@ mod tests {
             fs::read(inbox.path().join("report.pdf")).unwrap(),
             b"original"
         );
-        assert_eq!(copy_name(".env", 1), ".env - Copy");
+        assert_eq!(copy_name(".env", 2), ".env (2)");
         let long_name = format!("{}.pdf", "𠮷".repeat(125));
         let copy = copy_name(&long_name, 2);
         assert!(copy.encode_utf16().count() <= 255);
-        assert!(copy.ends_with(" - Copy (2).pdf"));
+        assert!(copy.ends_with(" (2).pdf"));
     }
 
     #[test]

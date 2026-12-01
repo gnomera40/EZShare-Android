@@ -3,8 +3,27 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import 'transfer_directory.dart';
+
 class TransferNotifications {
   static const channel = MethodChannel('com.gnomera.ezshare/transfers');
+
+  static Future<bool> openInboxInFiles() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final inbox = await TransferDirectory.openInbox();
+      return await channel.invokeMethod<bool>('openInboxInFiles', {
+            'path': inbox.root,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    } on FileSystemException {
+      return false;
+    }
+  }
 
   static Future<void> sent(List<String> names) async {
     if (names.isEmpty) return;

@@ -20,12 +20,14 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "fs", "io-util", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["io"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_System_Com",
+  "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Ole",
   "Win32_System_SystemServices",

@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicU8, Ordering},
+use std::{
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 const UNKNOWN: u8 = 255;
@@ -41,6 +44,8 @@ pub struct Transfers {
     sending: Option<Arc<Gauge>>,
     incoming: Vec<Weak<Gauge>>,
     received: Option<Arc<Gauge>>,
+    last_incoming: Option<Instant>,
+    incoming_notice: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Transfers {
@@ -55,10 +60,25 @@ impl Transfers {
     }
 
     pub fn receive(&mut self, label: String, total: Option<u64>) -> Arc<Gauge> {
+        self.last_incoming = Some(Instant::now());
         self.incoming.retain(|item| item.strong_count() > 0);
         let gauge = Gauge::new(label, total);
         self.incoming.push(Arc::downgrade(&gauge));
+        if let Some(notice) = &self.incoming_notice {
+            notice();
+        }
         gauge
+    }
+
+    pub fn on_receiving(&mut self, notice: impl Fn() + Send + Sync + 'static) {
+        self.incoming_notice = Some(Box::new(notice));
+    }
+
+    pub fn receiving_indicator(&self) -> bool {
+        self.incoming.iter().any(|gauge| gauge.strong_count() != 0)
+            || self
+                .last_incoming
+                .is_some_and(|started| started.elapsed() < Duration::from_millis(800))
     }
 
     pub fn finish_receive(&mut self, label: String) {

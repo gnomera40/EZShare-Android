@@ -4,13 +4,15 @@ import 'dart:io';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:ezshare/pages/nearby_page.dart';
+import 'package:ezshare/pages/qr_share_page.dart';
 import 'package:ezshare/pages/receive_page.dart';
 import 'package:ezshare/pages/send_page.dart';
 import 'package:ezshare/pages/server_page.dart';
-import 'package:ezshare/pages/send_receive_page.dart';
 import 'package:ezshare/services/file_receive_service.dart';
 import 'package:ezshare/services/background_nearby.dart';
 import 'package:ezshare/services/transfer_notifications.dart';
+import 'package:ezshare/services/lan_presence.dart';
+import 'package:ezshare/services/cached_share.dart';
 import 'package:ezshare/widgets/user_header.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -91,7 +93,7 @@ class _MyAppState extends State<MyApp> {
     });
     if (Platform.isAndroid) {
       _nearbyShare.setMethodCallHandler((call) async {
-        if (call.method == 'available') await _openNearbyShares();
+        if (call.method == 'available') await _openExternalShares();
       });
       TransferNotifications.channel.setMethodCallHandler((call) async {
         if (call.method == 'openInbox') await _openRequestedInbox();
@@ -131,7 +133,7 @@ class _MyAppState extends State<MyApp> {
         setState(() => _loading = false);
         if (Platform.isAndroid) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            unawaited(_openNearbyShares());
+            unawaited(_openExternalShares());
             unawaited(_openRequestedInbox());
           });
         }
@@ -154,6 +156,7 @@ class _MyAppState extends State<MyApp> {
     if (!mounted || requested != true || _inboxOpen) return;
     _inboxOpen = true;
     try {
+      if (await TransferNotifications.openInboxInFiles() || !mounted) return;
       await _navigator.currentState!.push<void>(
         MaterialPageRoute(builder: (_) => const ReceivePage(inboxOnly: true)),
       );
@@ -162,17 +165,40 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
-  Future<void> _openNearbyShares() async {
+  Future<void> _openExternalShares() async {
     if (!mounted || _loading || _navigator.currentState == null) return;
     try {
-      final shares = await _nearbyShare.invokeListMethod<List<Object?>>(
+      final shares = await _nearbyShare.invokeListMethod<Map<Object?, Object?>>(
         'takePending',
       );
       if (!mounted || shares == null) return;
       for (final share in shares) {
+        final paths = (share['paths'] as List<Object?>).cast<String>();
+        final id = share['peer'] as String?;
+        final peer =
+            id == null
+                ? null
+                : await LanPresence.instance.pairedShareTarget(id);
+        if (!mounted || (id != null && peer == null)) {
+          await deleteCachedShare(paths);
+          if (mounted) {
+            _messenger.currentState?.showSnackBar(
+              const SnackBar(content: Text('This device is no longer paired')),
+            );
+          }
+          continue;
+        }
         _navigator.currentState!.push<void>(
           MaterialPageRoute(
-            builder: (_) => SendPage(nearbySharedPaths: share.cast<String>()),
+            builder:
+                (_) =>
+                    share['mode'] == 'qr'
+                        ? QrSharePage(paths: paths)
+                        : SendPage(
+                          nearbySharedPaths: paths,
+                          nearbyPeer: peer,
+                          directShare: id != null,
+                        ),
           ),
         );
       }
@@ -422,11 +448,7 @@ class _HomeScaffoldState extends State<HomeScaffold> {
   int _selectedIndex = 0;
   String _username = 'User';
 
-  final List<Widget> _pages = [
-    const ServerPage(),
-    const SendReceivePage(),
-    const NearbyPage(),
-  ];
+  final List<Widget> _pages = [const NearbyPage(), const ServerPage()];
 
   @override
   void initState() {
@@ -533,12 +555,11 @@ class _HomeScaffoldState extends State<HomeScaffold> {
         unselectedItemColor: Colors.white60,
         onTap: (index) => setState(() => _selectedIndex = index),
         items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.share), label: 'Server'),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.send),
-            label: 'Send/Receive',
-          ),
           BottomNavigationBarItem(icon: Icon(Icons.wifi), label: 'Nearby'),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.dns_outlined),
+            label: 'Server',
+          ),
         ],
       ),
     );

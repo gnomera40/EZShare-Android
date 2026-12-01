@@ -19,7 +19,7 @@ use windows_sys::Win32::{
         Com::CoTaskMemFree,
         LibraryLoader::GetModuleHandleW,
         Ole::{OleInitialize, OleUninitialize},
-        SystemServices::{SS_ENDELLIPSIS, SS_OWNERDRAW},
+        SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_OWNERDRAW},
         Threading::CreateMutexW,
     },
     UI::{
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
             },
             EM_SETCUEBANNER, EM_SETLIMITTEXT, ODT_BUTTON,
         },
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus},
         Shell::{
             BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
             BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
@@ -47,8 +47,10 @@ use crate::{
     explorer,
     progress::ProgressDisplay,
     receiver::{NearbyPeer, Receipt, Receiver},
+    send_to,
     sender::{Action, Job},
     theme::Theme,
+    tray_badge::TrayBadge,
 };
 
 const TRAY_EVENT: u32 = WM_APP + 1;
@@ -57,10 +59,11 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const FILE_RECEIVED: u32 = WM_APP + 2;
 const SHOW_WINDOW: u32 = WM_APP + 3;
 const JOB_FINISHED: u32 = WM_APP + 4;
+const INCOMING_STARTED: u32 = WM_APP + 5;
 const RECEIPT_TIMER: usize = 3;
 const WINDOW_CLASS: &str = "EZShareRustTrayWindow";
 const APP_ICON: *const u16 = std::ptr::without_provenance(1);
-const SHOW_CODE: u32 = 1;
+const GENERATE_CODE: u32 = 1;
 const OPEN_INBOX: u32 = 2;
 const FORGET: u32 = 3;
 const QUIT: u32 = 4;
@@ -82,6 +85,10 @@ const SEND_LABEL: u32 = 19;
 const SEND_PROGRESS: u32 = 20;
 const RECEIVE_LABEL: u32 = 21;
 const RECEIVE_PROGRESS: u32 = 22;
+const SEND_FOLDER: u32 = 23;
+const SEND_TO_TIMER: usize = 4;
+const PAIRING_CODE_TIMER: usize = 5;
+const RECEIVING_ICON_TIMER: usize = 6;
 
 pub struct Instance(HANDLE);
 
@@ -120,11 +127,16 @@ struct Tray {
     peers: RefCell<Vec<NearbyPeer>>,
     jobs: tokio::sync::mpsc::Sender<Job>,
     busy: Cell<bool>,
+    hide_after_send: Cell<bool>,
+    app_icon: HICON,
+    receiving_icon: Option<TrayBadge>,
+    receiving_badge_visible: Cell<bool>,
     scan_until: Cell<Option<Instant>>,
     outcome: Arc<Mutex<Option<Result<String, String>>>>,
     theme: Theme,
     progress: RefCell<[Option<ProgressDisplay>; 2]>,
     animation_start: Instant,
+    send_to_devices: RefCell<Option<Vec<(String, String)>>>,
 }
 
 #[derive(Default)]
@@ -183,11 +195,16 @@ pub fn run(
             peers: RefCell::new(Vec::new()),
             jobs,
             busy: Cell::new(false),
+            hide_after_send: Cell::new(false),
+            app_icon,
+            receiving_icon: TrayBadge::new(app_icon),
+            receiving_badge_visible: Cell::new(false),
             scan_until: Cell::new(None),
             outcome: Arc::new(Mutex::new(None)),
             theme,
             progress: RefCell::new([None, None]),
             animation_start: Instant::now(),
+            send_to_devices: RefCell::new(None),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*context as *const Tray) as isize);
         if let Err(err) = create_controls(hwnd, module) {
@@ -200,7 +217,7 @@ pub fn run(
             USERNAME as i32,
             wide(&context.receiver.name()).as_ptr(),
         );
-        if !add_icon(hwnd) {
+        if !add_icon(hwnd, &context) {
             DestroyWindow(hwnd);
             return Err(io::Error::other(
                 "Could not add EZShare to the Windows notification area",
@@ -208,6 +225,20 @@ pub fn run(
         }
         let _ = ready.set(hwnd as usize);
         show_window(hwnd, &context);
+        sync_send_to(hwnd, &context);
+        SetTimer(hwnd, SEND_TO_TIMER, 3000, None);
+        let window = hwnd as usize;
+        context
+            .receiver
+            .transfers
+            .lock()
+            .unwrap()
+            .on_receiving(move || {
+                PostMessageW(window as HWND, INCOMING_STARTED, 0, 0);
+            });
+        if receiving_badge_active(&context) {
+            SetTimer(hwnd, RECEIVING_ICON_TIMER, 150, None);
+        }
         let mut message: MSG = mem::zeroed();
         loop {
             let result = GetMessageW(&mut message, null_mut(), 0, 0);
@@ -235,6 +266,21 @@ pub fn error(message: &str) {
     dialog(null_mut(), message, MB_OK | MB_ICONERROR);
 }
 
+pub fn send_from_explorer(peer: Option<&str>, paths: Vec<PathBuf>) -> io::Result<()> {
+    let hwnd = unsafe { FindWindowW(wide(WINDOW_CLASS).as_ptr(), null()) };
+    if hwnd.is_null() {
+        return Err(io::Error::other(
+            "EZShare is closed. Open it first, then use Send to again.",
+        ));
+    }
+    let peer = peer
+        .filter(|id| crate::receiver::is_token(id))
+        .ok_or_else(|| {
+            io::Error::other("Choose a paired device by name in Explorer’s Send to menu.")
+        })?;
+    send_to::forward(hwnd, peer, paths)
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -245,10 +291,32 @@ unsafe extern "system" fn window_proc(
         let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Tray;
         if let Some(state) = state.as_ref() {
             if msg == state.taskbar_created {
-                add_icon(hwnd);
+                add_icon(hwnd, state);
                 return 0;
             }
             match msg {
+                WM_COPYDATA => {
+                    let Some((id, files)) = send_to::read(lparam as *const _) else {
+                        return 0;
+                    };
+                    let Some(peer) = state
+                        .receiver
+                        .nearby_peers()
+                        .into_iter()
+                        .find(|peer| peer.paired && peer.id == id)
+                    else {
+                        return 2;
+                    };
+                    if state.busy.get() {
+                        return 3;
+                    }
+                    return isize::from(submit(
+                        hwnd,
+                        state,
+                        Action::Send { peer, files },
+                        "Sending files…",
+                    ));
+                }
                 WM_ERASEBKGND => {
                     state.theme.erase(hwnd, wparam as HDC);
                     return 1;
@@ -308,6 +376,7 @@ unsafe extern "system" fn window_proc(
                     if msg == SHOW_WINDOW
                         || matches!(lparam as u32, WM_LBUTTONUP | NIN_KEYSELECT) =>
                 {
+                    state.hide_after_send.set(false);
                     show_window(hwnd, state);
                     return 0;
                 }
@@ -326,6 +395,15 @@ unsafe extern "system" fn window_proc(
                 WM_TIMER => {
                     if wparam == RECEIPT_TIMER {
                         finish_receipt_notification(hwnd, state);
+                    } else if wparam == SEND_TO_TIMER {
+                        sync_send_to(hwnd, state);
+                    } else if wparam == PAIRING_CODE_TIMER {
+                        KillTimer(hwnd, PAIRING_CODE_TIMER);
+                        set_pairing_button(hwnd, "Generate Code", true);
+                    } else if wparam == RECEIVING_ICON_TIMER {
+                        if !refresh_receiving_icon(hwnd, state) {
+                            KillTimer(hwnd, RECEIVING_ICON_TIMER);
+                        }
                     } else if wparam == 2 {
                         refresh_progress(hwnd, state);
                     } else {
@@ -333,8 +411,12 @@ unsafe extern "system" fn window_proc(
                     }
                     return 0;
                 }
+                INCOMING_STARTED => {
+                    refresh_receiving_icon(hwnd, state);
+                    SetTimer(hwnd, RECEIVING_ICON_TIMER, 150, None);
+                    return 0;
+                }
                 JOB_FINISHED => {
-                    state.busy.set(false);
                     let result = state.outcome.lock().unwrap().take();
                     if let Some(result) = result {
                         match result {
@@ -350,9 +432,13 @@ unsafe extern "system" fn window_proc(
                             }
                         }
                     }
+                    state.busy.set(false);
                     refresh(hwnd, state);
                     refresh_nearby(hwnd, state);
                     refresh_progress(hwnd, state);
+                    if state.hide_after_send.replace(false) {
+                        hide_window(hwnd);
+                    }
                     return 0;
                 }
                 WM_CLOSE => {
@@ -447,8 +533,8 @@ unsafe fn menu(hwnd: HWND, state: &Tray) {
         AppendMenuW(
             popup,
             MF_STRING,
-            SHOW_CODE as usize,
-            wide("Pair device…").as_ptr(),
+            GENERATE_CODE as usize,
+            wide("Generate Code").as_ptr(),
         );
         AppendMenuW(
             popup,
@@ -495,7 +581,10 @@ unsafe fn menu(hwnd: HWND, state: &Tray) {
 unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
     unsafe {
         match selection {
-            SETTINGS => show_window(hwnd, state),
+            SETTINGS => {
+                state.hide_after_send.set(false);
+                show_window(hwnd, state);
+            }
             SAVE_NAME => {
                 let mut name = [0u16; 97];
                 let count =
@@ -519,7 +608,7 @@ unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
             }
             SCAN => start_scan(hwnd, state),
             PAIR_PEER => {
-                if let Some(peer) = selected_peer(hwnd, state) {
+                if let Some(peer) = selected_peer(hwnd, state).filter(|peer| peer.online) {
                     let code = pairing_input(hwnd);
                     if valid_code(&code) {
                         submit(hwnd, state, Action::Pair { peer, code }, "Pairing…");
@@ -548,6 +637,21 @@ unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
                     }
                 }
             }
+            SEND_FOLDER => {
+                if let Some(peer) = selected_peer(hwnd, state).filter(|peer| peer.paired)
+                    && let Some(folder) = choose_folder(hwnd, &state.receiver.receive_folder())
+                {
+                    submit(
+                        hwnd,
+                        state,
+                        Action::Send {
+                            peer,
+                            files: vec![folder],
+                        },
+                        "Sending folder…",
+                    );
+                }
+            }
             HIDE => {
                 hide_window(hwnd);
             }
@@ -563,17 +667,22 @@ unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
                     refresh(hwnd, state);
                 }
             }
-            SHOW_CODE => {
-                let code = state.receiver.pairing_code();
-                dialog(
-                    hwnd,
-                    &format!(
-                        "Pairing code: {code}\n\nIn EZShare on your phone, open Nearby, tap Pair next to {} and enter this code. The code expires in 2 minutes.",
-                        state.receiver.name()
-                    ),
-                    MB_OK | MB_ICONINFORMATION,
-                );
-                refresh(hwnd, state);
+            GENERATE_CODE => {
+                let button = GetDlgItem(hwnd, GENERATE_CODE as i32);
+                state.hide_after_send.set(false);
+                if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                    show_window(hwnd, state);
+                }
+                if IsWindowEnabled(button) != 0 {
+                    let code = state.receiver.pairing_code();
+                    set_pairing_button(hwnd, &code, false);
+                    SetTimer(
+                        hwnd,
+                        PAIRING_CODE_TIMER,
+                        crate::receiver::PAIRING_LIFETIME.as_millis() as u32,
+                        None,
+                    );
+                }
             }
             OPEN_INBOX => {
                 if !explorer::open_folder(hwnd, &state.receiver.receive_folder()) {
@@ -622,13 +731,13 @@ fn dialog(hwnd: HWND, text: &str, flags: u32) -> i32 {
 unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
     let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
     let button = WS_TABSTOP | BS_OWNERDRAW as u32;
-    let label = SS_ENDELLIPSIS;
+    let label = SS_ENDELLIPSIS | SS_CENTERIMAGE;
     let bar = SS_OWNERDRAW;
     let controls = [
-        ("STATIC", "Device name", 0, 0, 14, 15, 83, 20),
+        ("STATIC", "Device name", 0, label, 14, 10, 76, 26),
         ("EDIT", "", USERNAME, edit, 98, 11, 255, 24),
         ("BUTTON", "Save name", SAVE_NAME, button, 361, 10, 83, 26),
-        ("STATIC", "Save files to", 0, 0, 14, 43, 430, 17),
+        ("STATIC", "Save files to", 0, label, 14, 39, 430, 18),
         (
             "EDIT",
             "",
@@ -650,7 +759,7 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
             26,
         ),
         ("BUTTON", "Open", OPEN_INBOX, button, 381, 59, 63, 26),
-        ("STATIC", "Nearby devices", 0, 0, 14, 97, 327, 18),
+        ("STATIC", "Nearby devices", 0, label, 14, 89, 327, 25),
         ("BUTTON", "Refresh", SCAN, button, 361, 89, 83, 25),
         (
             "LISTBOX",
@@ -666,8 +775,8 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
         ("BUTTON", "Send files", SEND_FILES, button, 14, 228, 93, 29),
         (
             "BUTTON",
-            "Show my code",
-            SHOW_CODE,
+            "Generate Code",
+            GENERATE_CODE,
             button,
             116,
             228,
@@ -717,7 +826,17 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
             430,
             20,
         ),
-        ("STATIC", "", PAIR_STATUS, 0, 14, 375, 270, 18),
+        ("STATIC", "", PAIR_STATUS, label, 14, 368, 185, 28),
+        (
+            "BUTTON",
+            "Send folder",
+            SEND_FOLDER,
+            button,
+            204,
+            368,
+            117,
+            28,
+        ),
         ("BUTTON", "Hide to tray", HIDE, button, 329, 368, 115, 28),
     ];
     unsafe {
@@ -778,6 +897,30 @@ unsafe fn refresh(hwnd: HWND, state: &Tray) {
     }
 }
 
+unsafe fn sync_send_to(hwnd: HWND, state: &Tray) {
+    let mut devices: Vec<_> = state
+        .receiver
+        .nearby_peers()
+        .into_iter()
+        .filter(|peer| peer.paired)
+        .map(|peer| (peer.id, peer.name))
+        .collect();
+    devices.sort_unstable();
+    let mut previous = state.send_to_devices.borrow_mut();
+    if previous.as_ref() != Some(&devices) {
+        match explorer::sync_send_to(&devices) {
+            Ok(()) => *previous = Some(devices),
+            Err(err) => {
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    unsafe {
+                        set_status(hwnd, &format!("Could not update Explorer Send to: {err}"))
+                    };
+                }
+            }
+        }
+    }
+}
+
 fn valid_code(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit())
 }
@@ -804,13 +947,15 @@ unsafe fn update_buttons(hwnd: HWND, state: &Tray) {
     unsafe {
         let peer = selected_peer(hwnd, state);
         let available = !state.busy.get();
-        EnableWindow(
-            GetDlgItem(hwnd, SEND_FILES as i32),
-            (available && peer.as_ref().is_some_and(|p| p.paired)) as i32,
-        );
+        for button in [SEND_FILES, SEND_FOLDER] {
+            EnableWindow(
+                GetDlgItem(hwnd, button as i32),
+                (available && peer.as_ref().is_some_and(|p| p.paired)) as i32,
+            );
+        }
         EnableWindow(
             GetDlgItem(hwnd, PAIR_PEER as i32),
-            (available && peer.is_some()) as i32,
+            (available && peer.is_some_and(|p| p.online)) as i32,
         );
     }
 }
@@ -819,7 +964,8 @@ unsafe fn refresh_nearby(hwnd: HWND, state: &Tray) {
     unsafe {
         let list = GetDlgItem(hwnd, PEERS as i32);
         let peers = state.receiver.nearby_peers();
-        let count = peers.len();
+        let count = peers.iter().filter(|peer| peer.online).count();
+        let total = peers.len();
         if peers != *state.peers.borrow() {
             let selected = selected_peer(hwnd, state);
             let index = selected
@@ -832,14 +978,11 @@ unsafe fn refresh_nearby(hwnd: HWND, state: &Tray) {
             SendMessageW(list, LB_RESETCONTENT, 0, 0);
             for peer in &peers {
                 let name = format!(
-                    "{}  ·  {}{}",
+                    "{}  ·  {}  ·  {}  ·  {}",
                     peer.name,
-                    peer.address.ip(),
-                    if peer.paired {
-                        "  ·  Paired"
-                    } else {
-                        "  ·  Unpaired"
-                    }
+                    peer.platform_label(),
+                    if peer.paired { "Paired" } else { "Unpaired" },
+                    if peer.online { "Online" } else { "Offline" },
                 );
                 SendMessageW(list, LB_ADDSTRING, 0, wide(&name).as_ptr() as isize);
             }
@@ -854,10 +997,10 @@ unsafe fn refresh_nearby(hwnd: HWND, state: &Tray) {
             .is_some_and(|until| until > Instant::now())
         {
             "Scanning the local network…".to_owned()
-        } else if count == 0 {
+        } else if total == 0 {
             "No devices found. Keep EZShare open on the other device.".to_owned()
         } else {
-            format!("{count} online")
+            format!("{count} online · {} offline", total - count)
         };
         SetDlgItemTextW(hwnd, DISCOVERY_STATUS as i32, wide(&status).as_ptr());
         update_buttons(hwnd, state);
@@ -908,10 +1051,11 @@ unsafe fn refresh_progress(hwnd: HWND, state: &Tray) {
     }
 }
 
-unsafe fn submit(hwnd: HWND, state: &Tray, action: Action, status: &str) {
+unsafe fn submit(hwnd: HWND, state: &Tray, action: Action, status: &str) -> bool {
     if state.busy.get() {
-        return;
+        return false;
     }
+    let is_send = matches!(&action, Action::Send { .. });
     let window = hwnd as usize;
     let outcome = state.outcome.clone();
     let job = Job {
@@ -926,10 +1070,16 @@ unsafe fn submit(hwnd: HWND, state: &Tray, action: Action, status: &str) {
     unsafe {
         if state.jobs.try_send(job).is_ok() {
             state.busy.set(true);
+            if is_send && (IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0) {
+                state.hide_after_send.set(true);
+                show_window(hwnd, state);
+            }
             set_status(hwnd, status);
             update_buttons(hwnd, state);
+            true
         } else {
             set_status(hwnd, "The Nearby service is unavailable.");
+            false
         }
     }
 }
@@ -984,6 +1134,15 @@ unsafe fn show_window(hwnd: HWND, state: &Tray) {
         SetTimer(hwnd, 1, 1000, None);
         SetTimer(hwnd, 2, 200, None);
         SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe fn set_pairing_button(hwnd: HWND, text: &str, enabled: bool) {
+    unsafe {
+        let button = GetDlgItem(hwnd, GENERATE_CODE as i32);
+        SetWindowTextW(button, wide(text).as_ptr());
+        EnableWindow(button, i32::from(enabled));
+        InvalidateRect(button, null(), 1);
     }
 }
 
@@ -1055,18 +1214,58 @@ unsafe extern "system" fn preselect_folder(
     0
 }
 
-unsafe fn add_icon(hwnd: HWND) -> bool {
+fn receiving_badge_active(state: &Tray) -> bool {
+    state.receiving_icon.is_some()
+        && state
+            .receiver
+            .transfers
+            .lock()
+            .unwrap()
+            .receiving_indicator()
+}
+
+fn set_tray_appearance(icon: &mut NOTIFYICONDATAW, state: &Tray, receiving: bool) {
+    icon.hIcon = state
+        .receiving_icon
+        .as_ref()
+        .filter(|_| receiving)
+        .map_or(state.app_icon, TrayBadge::handle);
+    copy_text(
+        &mut icon.szTip,
+        if receiving {
+            "EZShare · Receiving files"
+        } else {
+            "EZShare · Waiting for files"
+        },
+    );
+}
+
+fn refresh_receiving_icon(hwnd: HWND, state: &Tray) -> bool {
+    let receiving = receiving_badge_active(state);
+    if receiving != state.receiving_badge_visible.get() {
+        let mut icon = icon_data(hwnd);
+        icon.uFlags = NIF_ICON | NIF_TIP;
+        set_tray_appearance(&mut icon, state, receiving);
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) } != 0 {
+            state.receiving_badge_visible.set(receiving);
+        }
+    }
+    receiving || state.receiving_badge_visible.get()
+}
+
+unsafe fn add_icon(hwnd: HWND, state: &Tray) -> bool {
     unsafe {
         let mut icon = icon_data(hwnd);
         icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         icon.uCallbackMessage = TRAY_EVENT;
-        icon.hIcon = LoadIconW(GetModuleHandleW(null()), APP_ICON);
-        copy_text(&mut icon.szTip, "EZShare · Waiting for files");
+        let receiving = receiving_badge_active(state);
+        set_tray_appearance(&mut icon, state, receiving);
         if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
             return false;
         }
         icon.Anonymous.uVersion = NOTIFYICON_VERSION;
         Shell_NotifyIconW(NIM_SETVERSION, &icon);
+        state.receiving_badge_visible.set(receiving);
         true
     }
 }
