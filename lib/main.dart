@@ -198,6 +198,7 @@ class _MyAppState extends State<MyApp> {
                           nearbySharedPaths: paths,
                           nearbyPeer: peer,
                           directShare: id != null,
+                          chooseSharedReceiver: share['mode'] == 'files',
                         ),
           ),
         );

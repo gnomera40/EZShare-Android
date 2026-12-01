@@ -631,6 +631,7 @@ class LanPresence extends ChangeNotifier {
         request,
         path: folder,
         folderName: folderName,
+        renameDuplicates: true,
         onStarted: notifications.started,
         onProgress: notifications.progress,
         onFinished: (name, completed) {

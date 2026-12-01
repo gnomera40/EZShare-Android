@@ -285,7 +285,7 @@ class MainActivity : FlutterActivity() {
             return null
         }
         if (intent.component?.className == "$packageName.QrCodeShare") return "qr"
-        return if (shortcutPeer(intent) != null) "paired" else null
+        return if (shortcutPeer(intent) != null) "paired" else "files"
     }
 
     private fun shortcutPeer(intent: Intent): String? {
@@ -328,19 +328,17 @@ class MainActivity : FlutterActivity() {
     @Suppress("DEPRECATION")
     private fun readShare(intent: Intent, mode: String) {
         val peer = shortcutPeer(intent)
-        val uris = try {
-            when (intent.action) {
-                Intent.ACTION_SEND_MULTIPLE ->
-                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
-                else -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
-            }.ifEmpty {
-                intent.clipData?.let { clip ->
-                    (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
-                }.orEmpty()
-            }.filterIsInstance<Uri>().distinct()
-        } catch (_: RuntimeException) {
-            emptyList()
-        }
+        val streams = runCatching {
+            when (val extra = intent.extras?.get(Intent.EXTRA_STREAM)) {
+                is Uri -> listOf(extra)
+                is List<*> -> extra.filterIsInstance<Uri>()
+                else -> emptyList()
+            }
+        }.getOrDefault(emptyList())
+        val clips = intent.clipData?.let { clip ->
+            (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+        }.orEmpty()
+        val uris = (streams + clips).distinct()
 
         Thread {
             val paths = uris.mapNotNull { uri ->

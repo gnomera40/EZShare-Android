@@ -176,6 +176,7 @@ class TransferDirectory {
     void Function(String name, int bytes, int? total)? onProgress,
     void Function(String name, bool completed)? onFinished,
     String? folderName,
+    bool renameDuplicates = false,
   }) async {
     final contentType = request.headers[HttpHeaders.contentTypeHeader];
     if (contentType == null) {
@@ -338,9 +339,45 @@ class TransferDirectory {
           return Response(400, body: 'Invalid filename');
         }
 
-        final destination = p.join(target, name);
-        final reservation =
+        var savedName = name;
+        var destination = p.join(target, savedName);
+        var reservation =
             Platform.isLinux ? destination : destination.toLowerCase();
+        if (renameDuplicates) {
+          for (
+            var copy = 2;
+            _pending.contains(reservation) ||
+                FileSystemEntity.typeSync(destination, followLinks: false) !=
+                    FileSystemEntityType.notFound;
+            copy++
+          ) {
+            if (copy > 1000) {
+              return Response(
+                409,
+                body: 'Could not find an available filename',
+              );
+            }
+            final extension = p.extension(name);
+            final suffix = ' ($copy)$extension';
+            var stem = p.basenameWithoutExtension(name);
+            while (stem.isNotEmpty &&
+                utf8.encode(stem).length + utf8.encode(suffix).length > 255) {
+              stem = String.fromCharCodes(
+                stem.runes.take(stem.runes.length - 1),
+              );
+            }
+            if (stem.isEmpty) {
+              return Response(
+                409,
+                body: 'Could not find an available filename',
+              );
+            }
+            savedName = '$stem$suffix';
+            destination = p.join(target, savedName);
+            reservation =
+                Platform.isLinux ? destination : destination.toLowerCase();
+          }
+        }
         if (!_pending.add(reservation)) {
           return Response(409, body: 'A file with that name is being uploaded');
         }
@@ -363,12 +400,12 @@ class TransferDirectory {
           var bytes = 0;
           started = true;
           try {
-            onStarted?.call(name, total);
+            onStarted?.call(savedName, total);
             await for (final chunk in readPart(part)) {
               await output.writeFrom(chunk);
               bytes += chunk.length;
               onBytes?.call(chunk.length);
-              onProgress?.call(name, bytes, total);
+              onProgress?.call(savedName, bytes, total);
             }
             await output.flush();
           } finally {
@@ -387,7 +424,7 @@ class TransferDirectory {
             await staging?.delete(recursive: true);
           } finally {
             _pending.remove(reservation);
-            if (started) onFinished?.call(name, completed);
+            if (started) onFinished?.call(savedName, completed);
           }
         }
       }

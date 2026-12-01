@@ -224,7 +224,6 @@ pub fn run(
             ));
         }
         let _ = ready.set(hwnd as usize);
-        show_window(hwnd, &context);
         sync_send_to(hwnd, &context);
         SetTimer(hwnd, SEND_TO_TIMER, 3000, None);
         let window = hwnd as usize;

@@ -81,6 +81,27 @@ void main() {
     }
   });
 
+  test('Nearby uploads preserve multiple files with the same name', () async {
+    String part(String data) =>
+        '--multiple\r\nContent-Disposition: form-data; name="file"; '
+        'filename="photo.jpg"\r\n\r\n$data\r\n';
+    final response = await storage.upload(
+      Request(
+        'POST',
+        Uri.parse('http://localhost/lan/upload'),
+        headers: {'content-type': 'multipart/form-data; boundary=multiple'},
+        body: '${part('first')}${part('second')}--multiple--\r\n',
+      ),
+      renameDuplicates: true,
+    );
+    expect(response.statusCode, 200);
+    expect(File(p.join(root.path, 'photo.jpg')).readAsStringSync(), 'first');
+    expect(
+      File(p.join(root.path, 'photo (2).jpg')).readAsStringSync(),
+      'second',
+    );
+  });
+
   test(
     'folder uploads preserve hierarchy, empty folders and duplicates',
     () async {

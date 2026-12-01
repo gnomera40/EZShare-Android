@@ -19,6 +19,7 @@ class SendPage extends StatefulWidget {
   final bool manualOnly;
   final bool folderOnly;
   final bool directShare;
+  final bool chooseSharedReceiver;
 
   const SendPage({
     super.key,
@@ -28,6 +29,7 @@ class SendPage extends StatefulWidget {
     this.manualOnly = false,
     this.folderOnly = false,
     this.directShare = false,
+    this.chooseSharedReceiver = false,
   });
 
   @override
@@ -64,6 +66,11 @@ class _SendPageState extends State<SendPage> {
       if (widget.directShare && _selectedFiles.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) unawaited(_sendFiles());
+        });
+      }
+      if (widget.chooseSharedReceiver && _selectedFiles.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_startFlow());
         });
       }
       return;
@@ -257,7 +264,7 @@ class _SendPageState extends State<SendPage> {
       _directShareStarted = widget.directShare;
       _uploadProgress = {
         for (final file in _selectedFiles)
-          if (_sentSharedPaths.contains(file.path)) file.name: 1.0,
+          if (_sentSharedPaths.contains(file.path)) file.path!: 1.0,
       };
     });
 
@@ -314,7 +321,7 @@ class _SendPageState extends State<SendPage> {
             if (!mounted) return;
             double progress = total != 0 ? sent / total : 0;
             setState(() {
-              _uploadProgress[fileName] = progress;
+              _uploadProgress[filePath] = progress;
             });
           },
         );
@@ -322,7 +329,7 @@ class _SendPageState extends State<SendPage> {
         sent.add(fileName);
         if (!mounted) return;
         setState(() {
-          _uploadProgress[fileName] = 1.0;
+          _uploadProgress[filePath] = 1.0;
           if (_isNearbyShare) _sentSharedPaths.add(filePath);
         });
       }
@@ -401,8 +408,8 @@ class _SendPageState extends State<SendPage> {
     return form;
   }
 
-  Widget _buildUploadProgress(String fileName) {
-    final progress = _uploadProgress[fileName] ?? 0.0;
+  Widget _buildUploadProgress(String? path) {
+    final progress = _uploadProgress[path] ?? 0.0;
     return LinearProgressIndicator(
       value: progress,
       color: progress == 1 ? Colors.green : Colors.orange,
@@ -502,8 +509,8 @@ class _SendPageState extends State<SendPage> {
                               style: const TextStyle(color: Colors.white),
                             ),
                             subtitle:
-                                _uploadProgress.containsKey(file.name)
-                                    ? _buildUploadProgress(file.name)
+                                _uploadProgress.containsKey(file.path)
+                                    ? _buildUploadProgress(file.path)
                                     : null,
                           );
                         },
