@@ -1,13 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod explorer;
-mod progress;
-mod receiver;
 mod send_to;
-mod sender;
 mod theme;
 mod tray;
 mod tray_badge;
+
+use ezshare_nearby::{progress, receiver, sender};
 
 use std::{
     io,
@@ -23,15 +22,17 @@ fn main() {
 
 fn run() -> io::Result<()> {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--send-to")) {
+    let request = if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--send-to")) {
         let peer = arguments.next().and_then(|id| id.into_string().ok());
-        return tray::send_from_explorer(
-            peer.as_deref(),
+        Some(send_to::Request::new(
+            peer,
             arguments.map(std::path::PathBuf::from).collect(),
-        );
-    }
-    let Some(_instance) = tray::Instance::claim()? else {
-        return Ok(());
+        )?)
+    } else {
+        None
+    };
+    let Some(_instance) = tray::Instance::claim(request.is_none())? else {
+        return request.map_or(Ok(()), tray::send_from_explorer);
     };
     let settings = dirs::data_local_dir()
         .ok_or_else(|| io::Error::other("Could not find Local AppData"))?
@@ -49,6 +50,8 @@ fn run() -> io::Result<()> {
         settings.join("tray-settings.json"),
         inbox,
         name,
+        receiver::DevicePlatform::Windows,
+        tray::approve_pairing,
         move |receipt| {
             inbox_notification.lock().unwrap().push(receipt);
             if let Some(hwnd) = notification_window.get() {
@@ -67,7 +70,7 @@ fn run() -> io::Result<()> {
                 tray::error(&format!("Nearby receiver stopped: {err}"));
             }
         })?;
-    let result = tray::run(receiver, received, jobs, &window);
+    let result = tray::run(receiver, received, jobs, &window, request);
     let _ = stop.send(());
     let _ = network.join();
     result

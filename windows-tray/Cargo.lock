@@ -200,13 +200,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ezshare-tray"
+name = "ezshare-nearby"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
- "dirs",
- "embed-resource",
  "futures-util",
  "hmac",
  "http-body-util",
@@ -220,6 +218,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "ezshare-tray"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "embed-resource",
+ "ezshare-nearby",
+ "tokio",
  "windows",
  "windows-sys 0.61.2",
 ]

@@ -17,8 +17,25 @@ use windows_sys::Win32::{
 const FILES_MESSAGE: usize = 0x455A_5346;
 const MAX_BYTES: usize = 64 * 1024;
 
-pub fn forward(hwnd: HWND, peer: &str, paths: Vec<PathBuf>) -> io::Result<()> {
-    let payload = encode(peer, &paths)?;
+pub struct Request {
+    pub peer: String,
+    pub paths: Vec<PathBuf>,
+}
+
+impl Request {
+    pub fn new(peer: Option<String>, paths: Vec<PathBuf>) -> io::Result<Self> {
+        let peer = peer
+            .filter(|id| crate::receiver::is_token(id))
+            .ok_or_else(|| {
+                io::Error::other("Choose a paired device by name in Explorer's Send to menu.")
+            })?;
+        validate_paths(&paths)?;
+        Ok(Self { peer, paths })
+    }
+}
+
+pub fn forward(hwnd: HWND, request: Request) -> io::Result<()> {
+    let payload = encode(&request.peer, &request.paths)?;
     let message = COPYDATASTRUCT {
         dwData: FILES_MESSAGE,
         cbData: (payload.len() * size_of::<u16>()) as u32,
@@ -43,16 +60,22 @@ pub fn forward(hwnd: HWND, peer: &str, paths: Vec<PathBuf>) -> io::Result<()> {
     };
     match (delivered, result) {
         (0, _) => Err(io::Error::other("Could not reach the running EZShare app.")),
-        (_, 1) => Ok(()),
-        (_, 2) => Err(io::Error::other("This device is no longer paired.")),
-        (_, 3) => Err(io::Error::other(
+        (_, result) => submission_result(result),
+    }
+}
+
+pub fn submission_result(result: usize) -> io::Result<()> {
+    match result {
+        1 => Ok(()),
+        2 => Err(io::Error::other("This device is no longer paired.")),
+        3 => Err(io::Error::other(
             "EZShare is busy. Try again after the current operation finishes.",
         )),
         _ => Err(io::Error::other("Could not hand the files to EZShare.")),
     }
 }
 
-fn encode(peer: &str, paths: &[PathBuf]) -> io::Result<Vec<u16>> {
+fn validate_paths(paths: &[PathBuf]) -> io::Result<()> {
     if paths.is_empty()
         || paths
             .iter()
@@ -63,6 +86,10 @@ fn encode(peer: &str, paths: &[PathBuf]) -> io::Result<Vec<u16>> {
             "Select files or folders in Explorer.",
         ));
     }
+    Ok(())
+}
+
+fn encode(peer: &str, paths: &[PathBuf]) -> io::Result<Vec<u16>> {
     let payload: Vec<u16> = peer
         .encode_utf16()
         .chain([0])
@@ -82,7 +109,7 @@ fn encode(peer: &str, paths: &[PathBuf]) -> io::Result<Vec<u16>> {
 }
 
 /// The window manager keeps the message buffer valid during WM_COPYDATA only.
-pub unsafe fn read(message: *const COPYDATASTRUCT) -> Option<(String, Vec<PathBuf>)> {
+pub unsafe fn read(message: *const COPYDATASTRUCT) -> Option<Request> {
     let message = unsafe { message.as_ref()? };
     let size = message.cbData as usize;
     if message.dwData != FILES_MESSAGE
@@ -100,7 +127,8 @@ pub unsafe fn read(message: *const COPYDATASTRUCT) -> Option<(String, Vec<PathBu
         .iter()
         .map(|&pair| u16::from_le_bytes(pair))
         .collect();
-    decode(&units)
+    let (peer, paths) = decode(&units)?;
+    Some(Request { peer, paths })
 }
 
 fn decode(units: &[u16]) -> Option<(String, Vec<PathBuf>)> {

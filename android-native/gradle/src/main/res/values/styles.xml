@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.EZShare" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#ED8627</item>
+        <item name="android:windowBackground">#191614</item>
+        <item name="android:statusBarColor">#191614</item>
+        <item name="android:navigationBarColor">#191614</item>
+    </style>
+</resources>

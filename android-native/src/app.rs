@@ -1,0 +1,566 @@
+use std::{
+    cell::RefCell,
+    fs, io,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use ezshare_nearby::{
+    receiver::{self, DevicePlatform, NearbyPeer, PAIRING_LIFETIME, Receiver},
+    sender::{Action, Job},
+};
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{JClass, JObject, JObjectArray, JString},
+    sys::jboolean,
+};
+use slint::{ModelRc, Timer, TimerMode, VecModel, android::android_activity::AndroidApp};
+use tokio::sync::{mpsc as jobs, oneshot};
+
+slint::include_modules!();
+
+static FOREGROUND: AtomicBool = AtomicBool::new(false);
+static TOP_INSET: AtomicI32 = AtomicI32::new(0);
+static BOTTOM_INSET: AtomicI32 = AtomicI32::new(0);
+static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
+
+enum Event {
+    Pairing(Approval),
+    Picked(Result<StagedFiles, String>, bool),
+    StorageError(String),
+    SharedStorageChanged,
+    StorageRestoreError(String),
+    Received(String),
+    Finished(Result<String, String>),
+    NetworkError(String),
+}
+
+struct Approval {
+    name: String,
+    decision: mpsc::SyncSender<bool>,
+    expires: Instant,
+}
+
+struct StagedFiles(Vec<PathBuf>);
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        if let Some(batch) = self.0.first().and_then(|p| p.parent()?.parent()) {
+            let _ = fs::remove_dir_all(batch);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Screen {
+    peers: Vec<NearbyPeer>,
+    approval: Option<Approval>,
+    picking_for: Option<(NearbyPeer, bool)>,
+    shared: Option<StagedFiles>,
+}
+
+#[unsafe(no_mangle)]
+fn android_main(app: AndroidApp) {
+    let data = app.internal_data_path();
+    slint::android::init(app.clone()).expect("initialize Android window");
+    let ui = MainWindow::new().expect("create EZShare window");
+    let Some(data) = data else {
+        ui.set_status("Android storage unavailable".into());
+        let _ = ui.run();
+        return;
+    };
+    if let Err(error) = run(&ui, app, data) {
+        ui.set_status(error.to_string().into());
+        let _ = ui.run();
+    }
+}
+
+fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let (events, updates) = mpsc::channel();
+    let pairing_events = events.clone();
+    let received_events = events.clone();
+    let (tcp, udp) = match receiver::bind() {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            receiver::bind_discovery_client()?
+        }
+        result => result?,
+    };
+    let private_receipts = data.join("received");
+    let receiver = Arc::new(Receiver::open(
+        data.join("pairings.json"),
+        private_receipts.clone(),
+        "EZShare Android".into(),
+        DevicePlatform::Android,
+        move |name| confirm(name, &pairing_events),
+        move |receipt| {
+            let _ = received_events.send(Event::Received(receipt.label));
+        },
+    )?);
+    configure_storage(ui, &app, &receiver);
+    let (queue, pending) = jobs::channel(1);
+    let (stop, shutdown) = oneshot::channel();
+    let network = receiver.clone();
+    let network_events = events.clone();
+    let worker = thread::Builder::new()
+        .name("ezshare-nearby".into())
+        .spawn(move || {
+            if let Err(error) = network.run(tcp, udp, pending, shutdown) {
+                let _ = network_events.send(Event::NetworkError(error.to_string()));
+            }
+        })?;
+    *EVENTS.lock().unwrap() = Some(events.clone());
+    let screen = Rc::new(RefCell::new(Screen::default()));
+    let storage_migration_marker = data.join("shared-storage-migration-complete");
+    let mut storage_migration_started = false;
+
+    ui.set_device_name(receiver.name().into());
+    let _ = android_call(&app, "acceptShares");
+
+    let weak = ui.as_weak();
+    let activity = app.clone();
+    ui.on_enable_storage(move || {
+        if android_call(&activity, "requestSharedStorage").is_err()
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_status("Could not open Android storage settings".into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    let activity = app.clone();
+    ui.on_open_received_folder(move || {
+        if android_call(&activity, "openReceivedFolder").is_err()
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.set_status("Could not open the received folder".into());
+        }
+    });
+
+    let service = receiver.clone();
+    ui.on_scan(move || service.scan_now());
+
+    let weak = ui.as_weak();
+    let service = receiver.clone();
+    ui.on_rename(move |name| {
+        if let Some(ui) = weak.upgrade() {
+            let result = service.set_name(name.as_str().trim());
+            ui.set_device_name(service.name().into());
+            ui.set_status(match result {
+                Ok(()) => "Device name saved".into(),
+                Err(error) => error.to_string().into(),
+            });
+            service.scan_now();
+        }
+    });
+
+    let weak = ui.as_weak();
+    let service = receiver.clone();
+    ui.on_forget(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_status(match service.forget_all() {
+                Ok(()) => "Saved pairings cleared".into(),
+                Err(error) => error.to_string().into(),
+            });
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = screen.clone();
+    let pair_queue = queue.clone();
+    let pair_events = events.clone();
+    ui.on_pair(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(peer) = state
+            .borrow()
+            .peers
+            .iter()
+            .find(|peer| peer.id == id.as_str())
+            .cloned()
+        else {
+            return;
+        };
+        let status = format!("Waiting for {} to accept", peer.name);
+        submit(
+            &ui,
+            &pair_queue,
+            &pair_events,
+            Action::Pair { peer },
+            &status,
+            None,
+        );
+    });
+
+    let weak = ui.as_weak();
+    let state = screen.clone();
+    let activity = app.clone();
+    let send_queue = queue.clone();
+    let send_events = events.clone();
+    ui.on_send(move |id, folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = state.borrow_mut();
+        let Some(peer) = state
+            .peers
+            .iter()
+            .find(|peer| peer.id == id.as_str() && peer.paired)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(files) = state.shared.take() {
+            ui.set_shared_files(0);
+            send_selection(&ui, &send_queue, &send_events, peer, files, false);
+            return;
+        }
+        state.picking_for = Some((peer, folder));
+        let picker = if folder {
+            "chooseFolder"
+        } else {
+            "chooseFiles"
+        };
+        if android_call(&activity, picker).is_err() {
+            state.picking_for = None;
+            ui.set_status("Could not open the Android picker".into());
+        } else {
+            ui.set_busy(true);
+            ui.set_status(
+                if folder {
+                    "Choose a folder to send"
+                } else {
+                    "Choose files to send"
+                }
+                .into(),
+            );
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = screen.clone();
+    ui.on_clear_share(move || {
+        state.borrow_mut().shared = None;
+        if let Some(ui) = weak.upgrade() {
+            ui.set_shared_files(0);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = screen.clone();
+    ui.on_answer(move |accept| {
+        if let (Some(ui), Some(approval)) = (weak.upgrade(), state.borrow_mut().approval.take()) {
+            ui.set_request("".into());
+            let _ = approval.decision.try_send(
+                accept && Instant::now() < approval.expires && FOREGROUND.load(Ordering::Relaxed),
+            );
+        }
+    });
+
+    let refresh = Timer::default();
+    let weak = ui.as_weak();
+    refresh.start(TimerMode::Repeated, Duration::from_millis(300), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let scale = ui.window().scale_factor().max(1.0);
+        ui.set_safe_top(TOP_INSET.load(Ordering::Relaxed) as f32 / scale);
+        ui.set_safe_bottom(BOTTOM_INSET.load(Ordering::Relaxed) as f32 / scale);
+        let mut state = screen.borrow_mut();
+        while let Ok(event) = updates.try_recv() {
+            match event {
+                Event::Pairing(approval) => {
+                    ui.set_request(approval.name.as_str().into());
+                    state.approval = Some(approval);
+                }
+                Event::Picked(result, true) => match result {
+                    Ok(files) if !files.0.is_empty() => {
+                        ui.set_shared_files(files.0.len().try_into().unwrap_or(i32::MAX));
+                        state.shared = Some(files);
+                        ui.set_status("Choose a paired device to send these files".into());
+                    }
+                    Ok(_) => ui.set_status("No files were attached to the share".into()),
+                    Err(error) => ui.set_status(error.into()),
+                },
+                Event::Picked(result, false) => {
+                    let peer = state.picking_for.take();
+                    ui.set_busy(false);
+                    match (peer, result) {
+                        (_, Err(error)) => ui.set_status(error.into()),
+                        (Some((peer, folder)), Ok(files)) if !files.0.is_empty() => {
+                            send_selection(&ui, &queue, &events, peer, files, folder);
+                        }
+                        _ => ui.set_status("Selection cancelled".into()),
+                    }
+                }
+                Event::StorageError(message) => ui.set_status(message.into()),
+                Event::SharedStorageChanged => configure_storage(&ui, &app, &receiver),
+                Event::StorageRestoreError(error) => {
+                    ui.set_status(format!("Could not restore previous files: {error}").into());
+                }
+                Event::Received(name) => {
+                    ui.set_status(format!("Received {name}").into());
+                }
+                Event::Finished(result) => {
+                    ui.set_busy(false);
+                    ui.set_status(result.unwrap_or_else(|error| error).into());
+                }
+                Event::NetworkError(error) => ui.set_status(error.into()),
+            }
+        }
+        if ui.get_storage_ready() && !storage_migration_started {
+            storage_migration_started = true;
+            let source = private_receipts.clone();
+            let destination = receiver.receive_folder();
+            let marker = storage_migration_marker.clone();
+            let progress = events.clone();
+            thread::spawn(move || {
+                if let Err(error) = crate::storage::restore(&source, &destination, &marker) {
+                    let _ = progress.send(Event::StorageRestoreError(error.to_string()));
+                }
+            });
+        }
+        if state.approval.as_ref().is_some_and(|approval| {
+            !FOREGROUND.load(Ordering::Relaxed) || approval.expires <= Instant::now()
+        }) {
+            if let Some(approval) = state.approval.take() {
+                let _ = approval.decision.try_send(false);
+            }
+            ui.set_request("".into());
+        }
+        let peers = receiver.nearby_peers();
+        if peers != state.peers {
+            ui.set_devices(ModelRc::new(VecModel::from(
+                peers.iter().map(device_row).collect::<Vec<_>>(),
+            )));
+            state.peers = peers;
+        }
+        let (sending, receiving) = receiver.transfers.lock().unwrap().snapshot();
+        if let Some(gauge) = sending.filter(|_| ui.get_busy()).or(receiving) {
+            let (label, percent) = gauge.display();
+            ui.set_transfer(label.into());
+            ui.set_progress(percent.map_or(-1.0, |value| f32::from(value) / 100.0));
+        } else {
+            ui.set_transfer("".into());
+            ui.set_progress(-1.0);
+        }
+    });
+
+    let result = ui.run();
+    refresh.stop();
+    *EVENTS.lock().unwrap() = None;
+    let _ = stop.send(());
+    let _ = worker.join();
+    result?;
+    Ok(())
+}
+
+fn device_row(peer: &NearbyPeer) -> DeviceRow {
+    let detail = match (peer.online, peer.paired) {
+        (true, true) => "Paired",
+        (true, false) => "Available",
+        (false, _) => "Offline",
+    };
+    DeviceRow {
+        id: peer.id.as_str().into(),
+        name: peer.name.as_str().into(),
+        detail: format!("{} / {detail}", peer.platform_label()).into(),
+        online: peer.online,
+        paired: peer.paired,
+    }
+}
+
+fn configure_storage(ui: &MainWindow, app: &AndroidApp, receiver: &Receiver) {
+    let storage = (|| -> Result<bool, Box<dyn std::error::Error>> {
+        let folder = with_activity(app, |env, activity| {
+            let path = env
+                .call_method(activity, "sharedStoragePath", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if path.is_null() {
+                return Ok(None);
+            }
+            Ok(Some(PathBuf::from(java_string(env, &JString::from(path))?)))
+        })?;
+        let Some(folder) = folder else {
+            return Ok(false);
+        };
+        fs::create_dir_all(&folder)?;
+        if !ui.get_storage_ready() || receiver.receive_folder() != folder {
+            receiver.set_receive_folder(folder)?;
+        }
+        Ok(true)
+    })();
+    let enabled = match storage {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            ui.set_status(format!("Shared storage unavailable: {error}").into());
+            false
+        }
+    };
+    receiver.set_receiving_enabled(enabled);
+    ui.set_storage_ready(enabled);
+}
+
+fn submit(
+    ui: &MainWindow,
+    queue: &jobs::Sender<Job>,
+    events: &mpsc::Sender<Event>,
+    action: Action,
+    status: &str,
+    files: Option<StagedFiles>,
+) {
+    let events = events.clone();
+    let job = Job {
+        action,
+        complete: Box::new(move |result| {
+            drop(files);
+            let _ = events.send(Event::Finished(result));
+        }),
+    };
+    if queue.try_send(job).is_ok() {
+        ui.set_busy(true);
+        ui.set_status(status.into());
+    } else {
+        ui.set_status("Nearby is busy or unavailable".into());
+    }
+}
+
+fn send_selection(
+    ui: &MainWindow,
+    queue: &jobs::Sender<Job>,
+    events: &mpsc::Sender<Event>,
+    peer: NearbyPeer,
+    files: StagedFiles,
+    folder: bool,
+) {
+    let action = Action::Send {
+        peer,
+        files: files.0.clone(),
+    };
+    let status = if folder {
+        "Sending folder"
+    } else {
+        "Sending files"
+    };
+    submit(ui, queue, events, action, status, Some(files));
+}
+
+fn confirm(name: &str, events: &mpsc::Sender<Event>) -> bool {
+    if !FOREGROUND.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (decision, result) = mpsc::sync_channel(1);
+    let expires = Instant::now() + PAIRING_LIFETIME;
+    events
+        .send(Event::Pairing(Approval {
+            name: name.to_owned(),
+            decision,
+            expires,
+        }))
+        .is_ok()
+        && result
+            .recv_timeout(expires.saturating_duration_since(Instant::now()))
+            .unwrap_or(false)
+}
+
+fn android_call(app: &AndroidApp, method: &str) -> jni::errors::Result<()> {
+    with_activity(app, |env, activity| {
+        env.call_method(activity, method, "()V", &[])?;
+        Ok(())
+    })
+}
+
+fn with_activity<T>(
+    app: &AndroidApp,
+    action: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+) -> jni::errors::Result<T> {
+    // NativeActivity owns both pointers for the lifetime of AndroidApp.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    let result = env.with_local_frame(8, |env| action(env, &activity));
+    if env.exception_check()? {
+        env.exception_clear()?
+    }
+    result
+}
+
+fn dispatch(event: Event) {
+    if let Some(events) = EVENTS.lock().unwrap().as_ref() {
+        let _ = events.send(event);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativeForeground(
+    _: JNIEnv,
+    _: JClass,
+    foreground: jboolean,
+) {
+    FOREGROUND.store(foreground != 0, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativeSharedStorageChanged(
+    _: JNIEnv,
+    _: JClass,
+) {
+    dispatch(Event::SharedStorageChanged);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativeInsets(
+    _: JNIEnv,
+    _: JClass,
+    top: i32,
+    bottom: i32,
+) {
+    TOP_INSET.store(top, Ordering::Relaxed);
+    BOTTOM_INSET.store(bottom, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativePicked<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    paths: JObjectArray<'a>,
+    error: JString<'a>,
+    shared: jboolean,
+) {
+    if !error.is_null() {
+        let message =
+            java_string(&mut env, &error).unwrap_or_else(|_| "Could not import files".into());
+        dispatch(Event::Picked(Err(message), shared != 0));
+        return;
+    }
+    let result = (|| {
+        let mut result = StagedFiles(Vec::new());
+        for index in 0..env.get_array_length(&paths)? {
+            let entry = JString::from(env.get_object_array_element(&paths, index)?);
+            let path = java_string(&mut env, &entry)?;
+            env.delete_local_ref(entry)?;
+            result.0.push(path.into());
+        }
+        Ok(result)
+    })();
+    dispatch(Event::Picked(
+        result.map_err(|_: jni::errors::Error| "Could not import files".into()),
+        shared != 0,
+    ));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativeStorageError<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    message: JString<'a>,
+) {
+    if let Ok(message) = java_string(&mut env, &message) {
+        dispatch(Event::StorageError(message));
+    }
+}
+
+fn java_string(env: &mut JNIEnv, value: &JString) -> jni::errors::Result<String> {
+    Ok(env.get_string(value)?.into())
+}
