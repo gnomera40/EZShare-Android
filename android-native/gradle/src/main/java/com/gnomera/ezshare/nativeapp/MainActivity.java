@@ -42,7 +42,7 @@ public final class MainActivity extends NativeActivity {
 
     private static native void nativeForeground(boolean foreground);
     private static native void nativeSharedStorageChanged();
-    private static native void nativeStorageError(String message);
+    private static native void nativePlatformError(String message);
     private static native void nativeInsets(int top, int bottom);
     private static native void nativePicked(String[] paths, String error, boolean shared);
 
@@ -102,7 +102,7 @@ public final class MainActivity extends NativeActivity {
                         WRITE_STORAGE);
                 }
             } catch (RuntimeException error) {
-                nativeStorageError("Could not open Android storage settings.");
+                nativePlatformError("Could not open Android storage settings.");
             }
         });
     }
@@ -111,7 +111,7 @@ public final class MainActivity extends NativeActivity {
         runOnUiThread(() -> {
             String path = sharedStoragePath();
             if (path == null || !new File(path).isDirectory()) {
-                nativeStorageError("The received folder is unavailable.");
+                nativePlatformError("The received folder is unavailable.");
                 return;
             }
             Uri folder = DocumentsContract.buildDocumentUri(
@@ -141,7 +141,17 @@ public final class MainActivity extends NativeActivity {
                     // Report the missing Files activity below.
                 }
             }
-            nativeStorageError("Could not open the received folder in Files.");
+            nativePlatformError("Could not open the received folder in Files.");
+        });
+    }
+
+    public void openRelease(String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (ActivityNotFoundException | SecurityException error) {
+                nativePlatformError("Could not open the GitHub release.");
+            }
         });
     }
 

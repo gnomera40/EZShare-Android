@@ -152,7 +152,15 @@ use windows_sys::Win32::{
 };
 
 pub fn open_folder(hwnd: HWND, folder: &Path) -> bool {
-    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    shell_open(hwnd, folder.as_os_str())
+}
+
+pub fn open_url(hwnd: HWND, url: &str) -> bool {
+    shell_open(hwnd, url.as_ref())
+}
+
+fn shell_open(hwnd: HWND, target: &std::ffi::OsStr) -> bool {
+    let path: Vec<u16> = target.encode_wide().chain([0]).collect();
     (unsafe {
         ShellExecuteW(
             hwnd,

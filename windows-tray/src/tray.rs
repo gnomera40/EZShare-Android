@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ezshare_release_check::{Platform, Update};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -62,6 +63,7 @@ const FILE_RECEIVED: u32 = WM_APP + 2;
 const SHOW_WINDOW: u32 = WM_APP + 3;
 const JOB_FINISHED: u32 = WM_APP + 4;
 const INCOMING_STARTED: u32 = WM_APP + 5;
+const UPDATE_CHECKED: u32 = WM_APP + 6;
 const RECEIPT_TIMER: usize = 3;
 const WINDOW_CLASS: &str = "EZShareRustTrayWindow";
 const APP_ICON: *const u16 = std::ptr::without_provenance(1);
@@ -86,8 +88,13 @@ const SEND_PROGRESS: u32 = 20;
 const RECEIVE_LABEL: u32 = 21;
 const RECEIVE_PROGRESS: u32 = 22;
 const SEND_FOLDER: u32 = 23;
+const CHECK_UPDATES: u32 = 24;
+const UNPAIR_DEVICE: u32 = 25;
+const DEVICE_ONLINE: usize = 1;
+const DEVICE_PAIRED: usize = 2;
 const SEND_TO_TIMER: usize = 4;
 const RECEIVING_ICON_TIMER: usize = 6;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Instance(HANDLE);
 
@@ -136,6 +143,13 @@ struct Tray {
     progress: RefCell<[Option<ProgressDisplay>; 2]>,
     animation_start: Instant,
     send_to_devices: RefCell<Option<Vec<(String, String)>>>,
+    updates: UpdateCheck,
+}
+
+#[derive(Default)]
+struct UpdateCheck {
+    checking: Cell<bool>,
+    result: Arc<Mutex<Option<(bool, Result<Option<Update>, String>)>>>,
 }
 
 #[derive(Default)]
@@ -205,6 +219,7 @@ pub fn run(
             progress: RefCell::new([None, None]),
             animation_start: Instant::now(),
             send_to_devices: RefCell::new(None),
+            updates: UpdateCheck::default(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*context as *const Tray) as isize);
         if let Err(err) = create_controls(hwnd, module) {
@@ -245,6 +260,7 @@ pub fn run(
                 return Err(error);
             }
         }
+        check_for_updates(hwnd, &context.updates, false);
         let mut message: MSG = mem::zeroed();
         loop {
             let result = GetMessageW(&mut message, null_mut(), 0, 0);
@@ -337,6 +353,14 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_DRAWITEM => {
                     if let Some(item) = (lparam as *const DRAWITEMSTRUCT).as_ref() {
+                        if item.CtlID == PEERS {
+                            state.theme.device_row(
+                                item,
+                                item.itemData & DEVICE_ONLINE != 0,
+                                item.itemData & DEVICE_PAIRED != 0,
+                            );
+                            return 1;
+                        }
                         if matches!(item.CtlID, SEND_PROGRESS | RECEIVE_PROGRESS) {
                             let index = usize::from(item.CtlID == RECEIVE_PROGRESS);
                             let progress = state.progress.borrow();
@@ -403,6 +427,11 @@ unsafe extern "system" fn window_proc(
                         finish_receipt_notification(hwnd, state);
                     } else if wparam == SEND_TO_TIMER {
                         sync_send_to(hwnd, state);
+                        if let Some(name) = state.receiver.take_remote_unpairs().last() {
+                            set_status(hwnd, &format!("{name} unpaired this device."));
+                            refresh(hwnd, state);
+                            refresh_nearby(hwnd, state);
+                        }
                     } else if wparam == RECEIVING_ICON_TIMER {
                         if !refresh_receiving_icon(hwnd, state) {
                             KillTimer(hwnd, RECEIVING_ICON_TIMER);
@@ -417,6 +446,10 @@ unsafe extern "system" fn window_proc(
                 INCOMING_STARTED => {
                     refresh_receiving_icon(hwnd, state);
                     SetTimer(hwnd, RECEIVING_ICON_TIMER, 150, None);
+                    return 0;
+                }
+                UPDATE_CHECKED => {
+                    show_update_result(hwnd, &state.updates);
                     return 0;
                 }
                 JOB_FINISHED => {
@@ -547,8 +580,14 @@ unsafe fn menu(hwnd: HWND, state: &Tray) {
             popup,
             forget_flags,
             FORGET as usize,
-            wide("Forget paired devices").as_ptr(),
+            wide("Unpair all devices").as_ptr(),
         );
+        let (label, flags) = if state.updates.checking.get() {
+            ("Checking for updates", MF_STRING | MF_GRAYED)
+        } else {
+            ("Check for updates", MF_STRING)
+        };
+        AppendMenuW(popup, flags, CHECK_UPDATES as usize, wide(label).as_ptr());
         AppendMenuW(popup, MF_SEPARATOR, 0, null());
         AppendMenuW(
             popup,
@@ -577,6 +616,7 @@ unsafe fn menu(hwnd: HWND, state: &Tray) {
 unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
     unsafe {
         match selection {
+            CHECK_UPDATES => check_for_updates(hwnd, &state.updates, true),
             SETTINGS => {
                 state.hide_after_send.set(false);
                 show_window(hwnd, state);
@@ -661,10 +701,25 @@ unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
                     );
                 }
             }
+            UNPAIR_DEVICE => {
+                if let Some(peer) = selected_peer(hwnd, state).filter(|peer| peer.paired) {
+                    match state.receiver.unpair(&peer.id) {
+                        Ok(()) => {
+                            set_status(hwnd, &format!("Unpaired from {}.", peer.name));
+                            refresh(hwnd, state);
+                            refresh_nearby(hwnd, state);
+                            sync_send_to(hwnd, state);
+                        }
+                        Err(error) => {
+                            dialog(hwnd, &error.to_string(), MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            }
             FORGET => {
                 if dialog(
                     hwnd,
-                    "Forget all paired devices? Pair them again before sending more files.",
+                    "Unpair all devices? Pair them again before sending more files.",
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
                 ) == IDYES
                     && let Err(err) = state.receiver.forget_all()
@@ -676,6 +731,8 @@ unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
                     );
                 }
                 refresh(hwnd, state);
+                refresh_nearby(hwnd, state);
+                sync_send_to(hwnd, state);
             }
             QUIT => {
                 DestroyWindow(hwnd);
@@ -738,6 +795,63 @@ pub fn approve_pairing(name: &str) -> bool {
     result >= 0 && selected == IDYES
 }
 
+fn check_for_updates(hwnd: HWND, updates: &UpdateCheck, manual: bool) {
+    if updates.checking.replace(true) {
+        return;
+    }
+    let window = hwnd as usize;
+    let result = updates.result.clone();
+    std::thread::spawn(move || {
+        let outcome = ezshare_release_check::check(Platform::Windows, VERSION)
+            .map_err(|error| error.to_string());
+        *result.lock().unwrap() = Some((manual, outcome));
+        unsafe { PostMessageW(window as HWND, UPDATE_CHECKED, 0, 0) };
+    });
+}
+
+fn show_update_result(hwnd: HWND, updates: &UpdateCheck) {
+    updates.checking.set(false);
+    let Some((manual, result)) = updates.result.lock().unwrap().take() else {
+        return;
+    };
+    match result {
+        Ok(Some(update)) => {
+            let message = format!(
+                "EZShare {} is available. You have {}.\n\nOpen the GitHub release page?",
+                update.version, VERSION
+            );
+            if dialog(
+                hwnd,
+                &message,
+                MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
+            ) == IDYES
+                && !explorer::open_url(hwnd, &update.url)
+            {
+                dialog(
+                    hwnd,
+                    "Could not open the GitHub release.",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+        Ok(None) if manual => {
+            dialog(
+                hwnd,
+                &format!("EZShare {VERSION}\n\nNo newer Windows release found."),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        Err(_) if manual => {
+            dialog(
+                hwnd,
+                &format!("EZShare {VERSION}\n\nCould not check GitHub. Try again later."),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        _ => {}
+    }
+}
+
 fn dialog(hwnd: HWND, text: &str, flags: u32) -> i32 {
     unsafe {
         MessageBoxW(
@@ -786,7 +900,12 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
             "LISTBOX",
             "",
             PEERS,
-            WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+            WS_TABSTOP
+                | WS_VSCROLL
+                | LBS_NOTIFY as u32
+                | LBS_NOINTEGRALHEIGHT as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
             14,
             118,
             430,
@@ -794,6 +913,7 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
         ),
         ("STATIC", "", DISCOVERY_STATUS, label, 14, 204, 430, 19),
         ("BUTTON", "Send files", SEND_FILES, button, 14, 228, 93, 29),
+        ("BUTTON", "Unpair", UNPAIR_DEVICE, button, 116, 228, 93, 29),
         ("BUTTON", "Pair device", PAIR_PEER, button, 345, 228, 99, 29),
         (
             "STATIC",
@@ -861,6 +981,10 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
             SendMessageW(control, WM_SETFONT, font as usize, 1);
+            if id == PEERS {
+                let row_height = (GetDialogBaseUnits() >> 16) + 2;
+                SendMessageW(control, LB_SETITEMHEIGHT, 0, row_height as isize);
+            }
             if id == USERNAME {
                 SendMessageW(control, EM_SETLIMITTEXT, 96, 0);
             }
@@ -928,7 +1052,7 @@ unsafe fn update_buttons(hwnd: HWND, state: &Tray) {
     unsafe {
         let peer = selected_peer(hwnd, state);
         let available = !state.busy.get();
-        for button in [SEND_FILES, SEND_FOLDER] {
+        for button in [SEND_FILES, SEND_FOLDER, UNPAIR_DEVICE] {
             EnableWindow(
                 GetDlgItem(hwnd, button as i32),
                 (available && peer.as_ref().is_some_and(|p| p.paired)) as i32,
@@ -962,7 +1086,12 @@ unsafe fn refresh_nearby(hwnd: HWND, state: &Tray) {
                     if peer.paired { "Paired" } else { "Unpaired" },
                     if peer.online { "Online" } else { "Offline" },
                 );
-                SendMessageW(list, LB_ADDSTRING, 0, wide(&name).as_ptr() as isize);
+                let row = SendMessageW(list, LB_ADDSTRING, 0, wide(&name).as_ptr() as isize);
+                if row >= 0 {
+                    let presence = usize::from(peer.online) * DEVICE_ONLINE
+                        | usize::from(peer.paired) * DEVICE_PAIRED;
+                    SendMessageW(list, LB_SETITEMDATA, row as usize, presence as isize);
+                }
             }
             *state.peers.borrow_mut() = peers;
             if let Some(index) = index {

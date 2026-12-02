@@ -16,9 +16,10 @@ use ezshare_nearby::{
     receiver::{self, DevicePlatform, NearbyPeer, PAIRING_LIFETIME, Receiver},
     sender::{Action, Job},
 };
+use ezshare_release_check::{Platform, Update};
 use jni::{
     JNIEnv, JavaVM,
-    objects::{JClass, JObject, JObjectArray, JString},
+    objects::{JClass, JObject, JObjectArray, JString, JValue},
     sys::jboolean,
 };
 use slint::{ModelRc, Timer, TimerMode, VecModel, android::android_activity::AndroidApp};
@@ -30,16 +31,21 @@ static FOREGROUND: AtomicBool = AtomicBool::new(false);
 static TOP_INSET: AtomicI32 = AtomicI32::new(0);
 static BOTTOM_INSET: AtomicI32 = AtomicI32::new(0);
 static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum Event {
     Pairing(Approval),
     Picked(Result<StagedFiles, String>, bool),
-    StorageError(String),
+    PlatformError(String),
     SharedStorageChanged,
     StorageRestoreError(String),
     Received(String),
     Finished(Result<String, String>),
     NetworkError(String),
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<Update>, String>,
+    },
 }
 
 struct Approval {
@@ -121,7 +127,41 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
     let mut storage_migration_started = false;
 
     ui.set_device_name(receiver.name().into());
+    ui.set_app_version(VERSION.into());
     let _ = android_call(&app, "acceptShares");
+
+    let available_update = Rc::new(RefCell::new(None::<Update>));
+    let weak = ui.as_weak();
+    let update_events = events.clone();
+    ui.on_check_for_updates(move || {
+        if let Some(ui) = weak.upgrade() {
+            check_for_updates(&ui, &update_events, true);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let activity = app.clone();
+    let update = available_update.clone();
+    ui.on_open_update(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let update = update.borrow();
+        if let Some(update) = update.as_ref() {
+            let opened = with_activity(&activity, |env, activity| {
+                let url = env.new_string(&update.url)?;
+                env.call_method(
+                    activity,
+                    "openRelease",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&url)],
+                )?;
+                Ok(())
+            });
+            if opened.is_err() {
+                ui.set_status("Could not open the GitHub release".into());
+            }
+        }
+    });
+    check_for_updates(ui, &events, false);
 
     let weak = ui.as_weak();
     let activity = app.clone();
@@ -162,10 +202,29 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
 
     let weak = ui.as_weak();
     let service = receiver.clone();
+    let state = screen.clone();
+    ui.on_unpair(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        let state = state.borrow();
+        let Some(peer) = state
+            .peers
+            .iter()
+            .find(|peer| peer.id == id.as_str() && peer.paired)
+        else {
+            return;
+        };
+        ui.set_status(match service.unpair(&peer.id) {
+            Ok(()) => format!("Unpaired from {}", peer.name).into(),
+            Err(error) => error.to_string().into(),
+        });
+    });
+
+    let weak = ui.as_weak();
+    let service = receiver.clone();
     ui.on_forget(move || {
         if let Some(ui) = weak.upgrade() {
             ui.set_status(match service.forget_all() {
-                Ok(()) => "Saved pairings cleared".into(),
+                Ok(()) => "All devices unpaired".into(),
                 Err(error) => error.to_string().into(),
             });
         }
@@ -294,7 +353,7 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
                         _ => ui.set_status("Selection cancelled".into()),
                     }
                 }
-                Event::StorageError(message) => ui.set_status(message.into()),
+                Event::PlatformError(message) => ui.set_status(message.into()),
                 Event::SharedStorageChanged => configure_storage(&ui, &app, &receiver),
                 Event::StorageRestoreError(error) => {
                     ui.set_status(format!("Could not restore previous files: {error}").into());
@@ -307,6 +366,25 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
                     ui.set_status(result.unwrap_or_else(|error| error).into());
                 }
                 Event::NetworkError(error) => ui.set_status(error.into()),
+                Event::UpdateChecked { manual, result } => {
+                    ui.set_checking_updates(false);
+                    let status = match result {
+                        Ok(Some(update)) => {
+                            ui.set_update_version(update.version.to_string().into());
+                            *available_update.borrow_mut() = Some(update);
+                            ""
+                        }
+                        Ok(None) => {
+                            ui.set_update_version("".into());
+                            *available_update.borrow_mut() = None;
+                            "No newer Android release found."
+                        }
+                        Err(_) => "Could not check GitHub. Try again later.",
+                    };
+                    if manual {
+                        ui.set_update_status(status.into());
+                    }
+                }
             }
         }
         if ui.get_storage_ready() && !storage_migration_started {
@@ -328,6 +406,9 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
                 let _ = approval.decision.try_send(false);
             }
             ui.set_request("".into());
+        }
+        if let Some(name) = receiver.take_remote_unpairs().last() {
+            ui.set_status(format!("{name} unpaired this device").into());
         }
         let peers = receiver.nearby_peers();
         if peers != state.peers {
@@ -369,6 +450,20 @@ fn device_row(peer: &NearbyPeer) -> DeviceRow {
         online: peer.online,
         paired: peer.paired,
     }
+}
+
+fn check_for_updates(ui: &MainWindow, events: &mpsc::Sender<Event>, manual: bool) {
+    if ui.get_checking_updates() {
+        return;
+    }
+    ui.set_checking_updates(true);
+    ui.set_update_status("".into());
+    let events = events.clone();
+    thread::spawn(move || {
+        let result = ezshare_release_check::check(Platform::Android, VERSION)
+            .map_err(|error| error.to_string());
+        let _ = events.send(Event::UpdateChecked { manual, result });
+    });
 }
 
 fn configure_storage(ui: &MainWindow, app: &AndroidApp, receiver: &Receiver) {
@@ -551,13 +646,13 @@ extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativePicked<
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativeStorageError<'a>(
+extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativePlatformError<'a>(
     mut env: JNIEnv<'a>,
     _: JClass<'a>,
     message: JString<'a>,
 ) {
     if let Ok(message) = java_string(&mut env, &message) {
-        dispatch(Event::StorageError(message));
+        dispatch(Event::PlatformError(message));
     }
 }
 

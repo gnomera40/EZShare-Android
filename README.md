@@ -11,6 +11,11 @@ receiving device, choose **Pair**, then accept the request on that device
 within one minute. Once paired, choose **Send files** or **Send folder**.
 Both devices remember their pairings across restarts.
 
+Choose **Unpair** on either device to remove the pairing. The other device
+removes it when it receives the request. If it is offline, EZShare retries
+when both apps are running and can reach each other. Both devices need
+version 0.1.1 or newer for this to work.
+
 ## Rust Android app
 
 The ARM64 Android app uses Slint for the UI and shares its Nearby engine
@@ -82,11 +87,33 @@ by the clock to reopen it. The icon may be under **Show hidden icons**. Use
 If Windows Firewall prompts for access, allow EZShare on the private network
 you use for sharing.
 
+## Updates and release versions
+
+Both apps check GitHub Releases on startup. To check manually, use
+**Settings → About → Check for updates** on Android or **Check for updates**
+in the Windows tray menu. The update prompt opens the release page in your
+browser.
+
+To publish an update, increment `version` in the corresponding Cargo
+manifest, build the app, and attach its installer to a published stable
+GitHub release. Use one of these tag formats.
+
+| App | Tag example | Release asset |
+| --- | --- | --- |
+| Android | `android-v0.1.1` | Signed `.apk` |
+| Windows | `windows-v0.1.1` | `.exe` or `.zip` containing the Windows app |
+
+Android derives its APK version name and version code from
+`android-native/Cargo.toml`. Run the Android build script with `-Release`
+to generate the unsigned release APK, then sign it with the same key as
+the previous release so Android can install it in place.
+
 ## Development
 
 Run the shared Nearby protocol and Windows tray tests from the repo root.
 
 ~~~powershell
 cargo test --locked --manifest-path nearby-core/Cargo.toml
+cargo test --locked --manifest-path release-check/Cargo.toml
 cargo test --locked --manifest-path windows-tray/Cargo.toml
 ~~~

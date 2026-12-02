@@ -48,15 +48,52 @@ pub struct Job {
 }
 
 pub async fn work(receiver: &Receiver, mut jobs: mpsc::Receiver<Job>) {
-    let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(Duration::from_secs(4)));
-    let client = Client::builder(TokioExecutor::new()).build(connector);
+    let client = client();
     while let Some(job) = jobs.recv().await {
         let outcome = match job.action {
             Action::Pair { peer } => pair(&client, receiver, &peer).await,
             Action::Send { peer, files } => send(&client, receiver, &peer, files).await,
         };
         (job.complete)(outcome);
+    }
+}
+
+fn client() -> LanClient {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(Duration::from_secs(4)));
+    Client::builder(TokioExecutor::new()).build(connector)
+}
+
+pub(crate) async fn sync_unpairs(receiver: &Receiver) {
+    let client = client();
+    let mut retry = time::interval(Duration::from_secs(5));
+    retry.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = retry.tick() => {}
+            _ = receiver.unpair_requested.notified() => {}
+        }
+        stream::iter(receiver.pending_unpairs())
+            .for_each_concurrent(4, |(id, key, address)| {
+                let client = &client;
+                async move {
+                    let nonce = token();
+                    let request = Request::post(format!("http://{address}/lan/unpair"))
+                        .header("x-ezshare-device", &receiver.id)
+                        .header("x-ezshare-target", &id)
+                        .header("x-ezshare-nonce", &nonce)
+                        .header(
+                            "x-ezshare-proof",
+                            proof(&key, "unpair", &receiver.id, &id, &nonce),
+                        );
+                    if let Ok(ack) = control(client, request).await
+                        && valid_proof(&key, "unpair-ack", &id, &receiver.id, &nonce, &ack)
+                    {
+                        receiver.acknowledge_unpair(&id, &key);
+                    }
+                }
+            })
+            .await;
     }
 }
 

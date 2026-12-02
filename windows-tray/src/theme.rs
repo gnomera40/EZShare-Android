@@ -5,14 +5,16 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         Gdi::{
-            CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-            DrawFocusRect, DrawTextW, FillRect, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor,
-            TRANSPARENT,
+            CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+            DeleteObject, DrawFocusRect, DrawTextW, FillRect, HBRUSH, HDC, SetBkColor, SetBkMode,
+            SetTextColor, TRANSPARENT,
         },
     },
     UI::{
-        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
-        WindowsAndMessaging::{GetClientRect, GetWindowTextW},
+        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED},
+        WindowsAndMessaging::{
+            GetClientRect, GetWindowTextW, LB_GETTEXT, LB_GETTEXTLEN, SendMessageW,
+        },
     },
 };
 
@@ -128,6 +130,48 @@ impl Theme {
             track.right = track.left + span;
         }
         unsafe { FillRect(item.hDC, &track, self.accent) };
+    }
+
+    pub fn device_row(&self, item: &DRAWITEMSTRUCT, online: bool, paired: bool) {
+        let brush = if item.itemState & ODS_SELECTED != 0 {
+            self.highlight
+        } else {
+            self.surface
+        };
+        let color = match (online, paired) {
+            (false, _) => MUTED,
+            (true, true) => ACCENT,
+            (true, false) => TEXT,
+        };
+        unsafe {
+            FillRect(item.hDC, &item.rcItem, brush);
+            if item.itemID != u32::MAX {
+                let row = item.itemID as usize;
+                let length = SendMessageW(item.hwndItem, LB_GETTEXTLEN, row, 0);
+                if length > 0 {
+                    let mut text = vec![0u16; length as usize + 1];
+                    let length =
+                        SendMessageW(item.hwndItem, LB_GETTEXT, row, text.as_mut_ptr() as isize);
+                    if length > 0 {
+                        let mut rect = item.rcItem;
+                        rect.left += 4;
+                        rect.right -= 4;
+                        SetBkMode(item.hDC, TRANSPARENT as i32);
+                        SetTextColor(item.hDC, color);
+                        DrawTextW(
+                            item.hDC,
+                            text.as_ptr(),
+                            length as i32,
+                            &mut rect,
+                            DT_END_ELLIPSIS | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                }
+            }
+            if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+                DrawFocusRect(item.hDC, &item.rcItem);
+            }
+        }
     }
 }
 

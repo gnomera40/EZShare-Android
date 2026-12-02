@@ -66,14 +66,22 @@ impl DevicePlatform {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     id: String,
     peers: HashMap<String, Peer>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    revocations: HashMap<String, Revocation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receive_folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     username: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Revocation {
+    peer: Peer,
+    pending: bool,
 }
 
 struct Challenge {
@@ -116,6 +124,8 @@ pub struct Receipt {
 
 pub struct Receiver {
     receiving_enabled: AtomicBool,
+    pub(crate) unpair_requested: tokio::sync::Notify,
+    remote_unpairs: Mutex<Vec<String>>,
     sessions: Mutex<Sessions>,
     nearby: Mutex<HashMap<String, (NearbyPeer, Instant)>>,
     scan_requested: tokio::sync::Notify,
@@ -145,6 +155,7 @@ impl Receiver {
                 let settings = Settings {
                     id: token(),
                     peers: HashMap::new(),
+                    revocations: HashMap::new(),
                     receive_folder: None,
                     username: None,
                 };
@@ -158,6 +169,10 @@ impl Receiver {
                 .peers
                 .iter()
                 .any(|(id, peer)| !is_token(id) || !is_token(&peer.key))
+            || settings
+                .revocations
+                .iter()
+                .any(|(id, revoked)| !is_token(id) || !is_token(&revoked.peer.key))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -169,6 +184,8 @@ impl Receiver {
         }
         Ok(Self {
             receiving_enabled: AtomicBool::new(true),
+            unpair_requested: tokio::sync::Notify::new(),
+            remote_unpairs: Mutex::new(Vec::new()),
             id: settings.id.clone(),
             sessions: Mutex::new(Sessions {
                 settings,
@@ -400,18 +417,138 @@ impl Receiver {
         Ok(())
     }
 
+    pub fn unpair(&self, id: &str) -> io::Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.queue_unpairs(&mut sessions, std::iter::once(id.to_owned()))
+    }
+
     pub fn forget_all(&self) -> io::Result<()> {
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.incoming_pairing.is_some() || !sessions.outgoing_pairing.is_empty() {
+        let ids: Vec<_> = sessions.settings.peers.keys().cloned().collect();
+        self.queue_unpairs(&mut sessions, ids)
+    }
+
+    fn queue_unpairs(
+        &self,
+        sessions: &mut Sessions,
+        ids: impl IntoIterator<Item = String>,
+    ) -> io::Result<()> {
+        let ids: HashSet<_> = ids.into_iter().collect();
+        if sessions
+            .incoming_pairing
+            .as_ref()
+            .is_some_and(|id| ids.contains(id))
+            || !sessions.outgoing_pairing.is_disjoint(&ids)
+        {
             return Err(io::Error::other("Wait for pairing to finish"));
         }
-        let peers = std::mem::take(&mut sessions.settings.peers);
+        let previous = sessions.settings.clone();
+        for id in &ids {
+            if let Some(peer) = sessions.settings.peers.remove(id) {
+                sessions.settings.revocations.insert(
+                    id.clone(),
+                    Revocation {
+                        peer,
+                        pending: true,
+                    },
+                );
+            }
+        }
         if let Err(err) = save(&self.settings_path, &sessions.settings) {
-            sessions.settings.peers = peers;
+            sessions.settings = previous;
             return Err(err);
         }
-        sessions.challenges.clear();
+        sessions.challenges.retain(|(id, _), _| !ids.contains(id));
+        self.unpair_requested.notify_one();
         Ok(())
+    }
+
+    pub fn take_remote_unpairs(&self) -> Vec<String> {
+        std::mem::take(&mut *self.remote_unpairs.lock().unwrap())
+    }
+
+    pub(crate) fn pending_unpairs(&self) -> Vec<(String, String, SocketAddr)> {
+        let nearby = self.nearby.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .settings
+            .revocations
+            .iter()
+            .filter_map(|(id, revocation)| {
+                if !revocation.pending {
+                    return None;
+                }
+                let address = nearby
+                    .get(id)
+                    .filter(|(_, seen)| seen.elapsed() < Duration::from_secs(10))
+                    .and_then(|(peer, _)| peer.address)
+                    .or(revocation.peer.address)?;
+                Some((id.clone(), revocation.peer.key.clone(), address))
+            })
+            .collect()
+    }
+
+    pub(crate) fn acknowledge_unpair(&self, id: &str, key: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(revocation) = sessions.settings.revocations.get_mut(id)
+            && revocation.pending
+            && revocation.peer.key == key
+        {
+            revocation.pending = false;
+            if save(&self.settings_path, &sessions.settings).is_err() {
+                sessions.settings.revocations.get_mut(id).unwrap().pending = true;
+            }
+        }
+    }
+
+    fn receive_unpair(&self, headers: &HeaderMap) -> Reply {
+        if header(headers, "x-ezshare-target") != Some(&self.id) {
+            return reply(StatusCode::NOT_FOUND, "Receiver unavailable");
+        }
+        let (Some(id), Some(nonce), Some(signature)) = (
+            header(headers, "x-ezshare-device").filter(|id| is_token(id)),
+            header(headers, "x-ezshare-nonce").filter(|nonce| is_token(nonce)),
+            header(headers, "x-ezshare-proof"),
+        ) else {
+            return reply(StatusCode::BAD_REQUEST, "Invalid unpair request");
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        let current = sessions.settings.peers.get(id);
+        let peer = current.or_else(|| {
+            sessions
+                .settings
+                .revocations
+                .get(id)
+                .map(|revocation| &revocation.peer)
+        });
+        let Some(peer) =
+            peer.filter(|peer| valid_proof(&peer.key, "unpair", id, &self.id, nonce, signature))
+        else {
+            return reply(StatusCode::FORBIDDEN, "Invalid unpair proof");
+        };
+        let acknowledgement = proof(&peer.key, "unpair-ack", &self.id, id, nonce);
+        if current.is_some() {
+            let peer = sessions.settings.peers.remove(id).unwrap();
+            let name = peer.name.clone();
+            sessions.settings.revocations.insert(
+                id.to_owned(),
+                Revocation {
+                    peer,
+                    pending: false,
+                },
+            );
+            if save(&self.settings_path, &sessions.settings).is_err() {
+                let peer = sessions.settings.revocations.remove(id).unwrap().peer;
+                sessions.settings.peers.insert(id.to_owned(), peer);
+                return reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not save unpairing",
+                );
+            }
+            sessions.challenges.retain(|(sender, _), _| sender != id);
+            self.remote_unpairs.lock().unwrap().push(name);
+        }
+        (StatusCode::OK, acknowledgement)
     }
 
     fn pair(&self, sender: &str, headers: &HeaderMap) -> Reply {
@@ -468,8 +605,12 @@ impl Receiver {
     }
 
     fn save_peer(&self, sessions: &mut Sessions, id: &str, peer: Peer) -> io::Result<()> {
+        let revoked = sessions.settings.revocations.remove(id);
         let previous = sessions.settings.peers.insert(id.to_owned(), peer);
         if let Err(err) = save(&self.settings_path, &sessions.settings) {
+            if let Some(revoked) = revoked {
+                sessions.settings.revocations.insert(id.to_owned(), revoked);
+            }
             if let Some(previous) = previous {
                 sessions.settings.peers.insert(id.to_owned(), previous);
             } else {
@@ -585,6 +726,7 @@ impl Receiver {
                 result = axum::serve(tcp, routes) => result,
                 () = discover(udp, port, &self) => Ok(()),
                 () = sender::work(&self, jobs) => Ok(()),
+                () = sender::sync_unpairs(&self) => Ok(()),
                 _ = shutdown => Ok(()),
             }
         });
@@ -595,6 +737,7 @@ impl Receiver {
     fn routes(self: Arc<Self>) -> Router {
         Router::new()
             .route("/lan/pair-request", post(pair))
+            .route("/lan/unpair", post(unpair))
             .route("/lan/verify", post(verify))
             .route("/lan/upload", post(upload))
             .route("/lan/folder", post(upload_folder))
@@ -715,6 +858,10 @@ async fn pair(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Repl
         }
         _ => reply(StatusCode::BAD_REQUEST, "Invalid device ID"),
     }
+}
+
+async fn unpair(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Reply {
+    receiver.receive_unpair(&headers)
 }
 
 async fn verify(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Reply {
@@ -1318,6 +1465,51 @@ mod tests {
                 b"folder file"
             );
         }
+
+        let old_key = first.peer_key(&second.id).unwrap();
+        let nonce = token();
+        let mut request = HeaderMap::new();
+        request.insert("x-ezshare-device", first.id.parse().unwrap());
+        request.insert("x-ezshare-target", second.id.parse().unwrap());
+        request.insert("x-ezshare-nonce", nonce.parse().unwrap());
+        request.insert("x-ezshare-proof", HeaderValue::from_static("invalid"));
+        assert_eq!(second.receive_unpair(&request).0, StatusCode::FORBIDDEN);
+        assert_eq!(second.paired_count(), 1);
+
+        first.unpair(&second.id).unwrap();
+        assert_eq!(first.paired_count(), 0);
+        assert_eq!(second.paired_count(), 1);
+        let reopened = open("First");
+        assert_eq!(reopened.paired_count(), 0);
+        assert_eq!(reopened.pending_unpairs().len(), 1);
+        let worker = reopened.clone();
+        let unpairs = tokio::spawn(async move { sender::sync_unpairs(&worker).await });
+        time::timeout(Duration::from_secs(3), async {
+            while !reopened.pending_unpairs().is_empty() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(second.paired_count(), 0);
+        assert_eq!(second.take_remote_unpairs(), ["First"]);
+        assert!(open("First").pending_unpairs().is_empty());
+        assert_eq!(open("Second").paired_count(), 0);
+        unpairs.abort();
+
+        request.insert(
+            "x-ezshare-proof",
+            proof(&old_key, "unpair", &first.id, &second.id, &nonce)
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(second.receive_unpair(&request).0, StatusCode::OK);
+        assert!(second.take_remote_unpairs().is_empty());
+        first.set_name("First").unwrap();
+        request_pairing().await.unwrap();
+        assert_eq!(second.receive_unpair(&request).0, StatusCode::FORBIDDEN);
+        assert_eq!(second.paired_count(), 1);
+
         drop(queue);
         sender.await.unwrap();
         server.abort();

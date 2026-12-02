@@ -1,7 +1,8 @@
 param(
     [string]$Sdk = $env:ANDROID_HOME,
     [string]$Ndk = $env:ANDROID_NDK_ROOT,
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$Release
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,7 +22,14 @@ $env:AR_aarch64_linux_android = Join-Path $llvm 'llvm-ar.exe'
 $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'
 
 $cargoOptions = @('rustc', '--locked', '--manifest-path', "$PSScriptRoot/Cargo.toml", '--target', 'aarch64-linux-android')
-$gradleOptions = @('-p', "$PSScriptRoot/gradle", 'assembleDebug')
+$profile = 'debug'
+$gradleTask = 'assembleDebug'
+if ($Release) {
+    $profile = 'release'
+    $gradleTask = 'assembleRelease'
+    $cargoOptions += '--release'
+}
+$gradleOptions = @('-p', "$PSScriptRoot/gradle", $gradleTask)
 if ($Offline) {
     $cargoOptions += '--offline'
     $gradleOptions += '--offline'
@@ -30,8 +38,8 @@ $cargoOptions += @('--', '-C', 'link-arg=-Wl,-z,max-page-size=16384', '-C', 'lin
 cargo @cargoOptions
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$libraries = Join-Path $PSScriptRoot 'build/rust-libs/arm64-v8a'
+$libraries = Join-Path $PSScriptRoot "build/rust-libs/$profile/arm64-v8a"
 New-Item -ItemType Directory -Force $libraries | Out-Null
-Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/aarch64-linux-android/debug/libezshare_android.so" -Destination $libraries
+Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/aarch64-linux-android/$profile/libezshare_android.so" -Destination $libraries
 & "$PSScriptRoot/gradlew.bat" @gradleOptions
 exit $LASTEXITCODE
