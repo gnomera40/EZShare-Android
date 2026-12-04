@@ -10,6 +10,7 @@ export struct DeviceRow {
 
 export component MainWindow inherits Window {
     title: "EZShare";
+    default-font-size: 14px;
     background: #191614;
     init => { Palette.color-scheme = ColorScheme.dark; }
     private property <color> accent: #ed8627;
@@ -20,6 +21,7 @@ export component MainWindow inherits Window {
     in property <string> transfer;
     in property <float> progress: -1;
     in property <bool> busy;
+    in property <bool> can-cancel-send;
     in property <int> shared-files;
     in property <string> device-name;
     in property <bool> storage-ready;
@@ -29,11 +31,13 @@ export component MainWindow inherits Window {
     in property <bool> checking-updates;
     in property <length> safe-top;
     in property <length> safe-bottom;
-    property <int> page;
+    in-out property <int> page;
     callback scan();
     callback pair(string);
     callback send(string, bool);
+    callback cancel-send();
     callback clear-share();
+    callback show-qr-code();
     callback answer(bool);
     callback rename(string);
     callback forget();
@@ -105,15 +109,19 @@ export component MainWindow inherits Window {
         if root.page == 0 : VerticalLayout {
             vertical-stretch: 1;
             spacing: 10px;
-            if root.shared-files > 0 : HorizontalBox {
-                padding: 0px;
+            if root.shared-files > 0 : VerticalLayout {
+                spacing: 4px;
                 Text {
                     text: "\{root.shared-files} shared files ready to send";
                     color: #faf9f6;
                     wrap: word-wrap;
                     vertical-alignment: center;
                 }
-                Button { text: "Clear"; clicked => { root.clear-share(); } }
+                HorizontalBox {
+                    padding: 0px;
+                    Button { text: "QR Code"; primary: true; clicked => { root.show-qr-code(); } }
+                    Button { text: "Clear"; clicked => { root.clear-share(); } }
+                }
             }
             HorizontalBox {
                 padding: 0px;
@@ -137,33 +145,39 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     spacing: 6px;
                     alignment: start;
-                    for device in root.devices : Rectangle {
-                        background: root.surface;
+                    for device in root.devices : card := Rectangle {
+                        property <bool> offline-paired: device.paired && !device.online;
+                        background: self.offline-paired ? #262321 : root.surface;
                         border-radius: 8px;
                         vertical-stretch: 0;
                         VerticalLayout {
                             padding: 8px;
                             spacing: 4px;
-                            Text { text: device.name; color: #faf9f6; font-size: 17px; overflow: elide; }
-                            Text { text: device.detail; color: #c6c3bd; font-size: 13px; }
-                            HorizontalBox {
+                            Text { text: device.name; color: card.offline-paired ? #b3afaa : #faf9f6; font-size: 17px; overflow: elide; }
+                            Text { text: device.detail; color: card.offline-paired ? #a29e99 : #c6c3bd; font-size: 13px; }
+                            if device.paired : HorizontalBox {
                                 padding: 0px;
+                                spacing: 4px;
                                 Button {
-                                    text: device.paired ? "Pair again" : "Pair";
-                                    primary: !device.paired;
-                                    enabled: device.online && !root.busy;
-                                    clicked => { root.pair(device.id); }
-                                }
-                                if device.paired : Button {
                                     text: root.shared-files > 0 ? "Send shared files" : "Send files";
                                     primary: true;
                                     enabled: !root.busy;
                                     clicked => { root.send(device.id, false); }
                                 }
-                                if device.paired && root.shared-files == 0 : Button {
+                                if root.shared-files == 0 : Button {
                                     text: "Send folder";
                                     enabled: !root.busy;
                                     clicked => { root.send(device.id, true); }
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 4px;
+                                Button {
+                                    text: device.paired ? "Pair again" : "Pair";
+                                    primary: !device.paired;
+                                    enabled: (device.paired || device.online) && !root.busy;
+                                    clicked => { root.pair(device.id); }
                                 }
                                 if device.paired : Button {
                                     text: "Unpair";
@@ -215,6 +229,10 @@ export component MainWindow inherits Window {
         }
         if root.transfer != "" : Text { text: root.transfer; color: #faf9f6; overflow: elide; }
         if root.progress >= 0 : ProgressIndicator { progress: root.progress; }
+        if root.can-cancel-send : Button {
+            text: "Cancel send";
+            clicked => { root.cancel-send(); }
+        }
         Text { text: root.status; color: #c6c3bd; wrap: word-wrap; font-size: 13px; }
     }
 }

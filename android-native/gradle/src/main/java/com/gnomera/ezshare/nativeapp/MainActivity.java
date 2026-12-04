@@ -1,14 +1,23 @@
 package com.gnomera.ezshare.nativeapp;
 
 import android.Manifest;
+import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Insets;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,14 +26,27 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
+import android.view.ContextThemeWrapper;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.WindowInsets;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.WriterException;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -35,6 +57,9 @@ public final class MainActivity extends NativeActivity {
     private static final int MAX_FOLDER_DEPTH = 128;
     private boolean rustReady;
     private boolean askedForStorage;
+    private boolean launchedForShare;
+    private BrowserShare browserShare;
+    private AlertDialog browserDialog;
 
     static {
         System.loadLibrary("ezshare_android");
@@ -44,11 +69,13 @@ public final class MainActivity extends NativeActivity {
     private static native void nativeSharedStorageChanged();
     private static native void nativePlatformError(String message);
     private static native void nativeInsets(int top, int bottom);
-    private static native void nativePicked(String[] paths, String error, boolean shared);
+    private static native void nativePicked(String[] paths, String error, boolean shared, boolean qr);
 
     @Override
     protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        String action = getIntent().getAction();
+        launchedForShare = Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action);
         View content = findViewById(android.R.id.content);
         content.addOnLayoutChangeListener((view, left, top, right, bottom,
                 oldLeft, oldTop, oldRight, oldBottom) -> publishInsets());
@@ -65,7 +92,7 @@ public final class MainActivity extends NativeActivity {
     @Override
     protected void onPostResume() {
         super.onPostResume();
-        if (!askedForStorage) {
+        if (!askedForStorage && !launchedForShare) {
             askedForStorage = true;
             if (!hasStorageAccess()) requestSharedStorage();
         }
@@ -75,6 +102,113 @@ public final class MainActivity extends NativeActivity {
     protected void onPause() {
         nativeForeground(false);
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        stopBrowserShare();
+        super.onStop();
+    }
+
+    public synchronized void showBrowserShare(String[] paths) {
+        stopBrowserShare();
+        InetAddress address = localShareAddress();
+        if (address == null) {
+            nativePlatformError("Connect to Wi-Fi or Ethernet to share a QR code.");
+            return;
+        }
+        try {
+            BrowserShare share = new BrowserShare(address, paths);
+            browserShare = share;
+            runOnUiThread(() -> displayBrowserShare(share));
+        } catch (IOException error) {
+            nativePlatformError("Could not start browser sharing.");
+        }
+    }
+
+    public synchronized void stopBrowserShare() {
+        if (browserShare != null) {
+            browserShare.close();
+            browserShare = null;
+        }
+        AlertDialog dialog = browserDialog;
+        browserDialog = null;
+        if (dialog != null) runOnUiThread(dialog::dismiss);
+    }
+
+    private InetAddress localShareAddress() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+            if (capabilities == null || !(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) continue;
+            LinkProperties properties = manager.getLinkProperties(network);
+            if (properties == null) continue;
+            for (LinkAddress link : properties.getLinkAddresses()) {
+                InetAddress address = link.getAddress();
+                if (address instanceof Inet4Address && !address.isLoopbackAddress()) return address;
+            }
+        }
+        return null;
+    }
+
+    private synchronized void displayBrowserShare(BrowserShare share) {
+        if (browserShare != share || isFinishing() || isDestroyed()) return;
+        BitMatrix matrix;
+        try {
+            matrix = new QRCodeWriter().encode("http://" + share.address(), BarcodeFormat.QR_CODE,
+                    600, 600);
+        } catch (WriterException error) {
+            stopBrowserShare();
+            nativePlatformError("Could not create the QR code.");
+            return;
+        }
+        int[] pixels = new int[matrix.getWidth() * matrix.getHeight()];
+        for (int y = 0; y < matrix.getHeight(); y++) {
+            for (int x = 0; x < matrix.getWidth(); x++) {
+                pixels[y * matrix.getWidth() + x] = matrix.get(x, y) ? Color.BLACK : Color.WHITE;
+            }
+        }
+        Configuration fixedText = new Configuration();
+        fixedText.fontScale = 1.0f;
+        ContextThemeWrapper context = new ContextThemeWrapper(this, 0);
+        context.applyOverrideConfiguration(fixedText);
+        ScrollView scroll = new ScrollView(context);
+        LinearLayout content = new LinearLayout(context);
+        content.setOrientation(LinearLayout.VERTICAL);
+        int padding = Math.round(20 * getResources().getDisplayMetrics().density);
+        content.setPadding(padding, padding / 2, padding, padding / 2);
+        scroll.addView(content);
+        ImageView qr = new ImageView(context);
+        qr.setImageBitmap(Bitmap.createBitmap(pixels, matrix.getWidth(), matrix.getHeight(),
+                Bitmap.Config.ARGB_8888));
+        qr.setAdjustViewBounds(true);
+        qr.setMaxHeight(padding * 12);
+        qr.setContentDescription("QR code for the download address");
+        content.addView(qr, new LinearLayout.LayoutParams(-1, -2));
+        TextView instructions = new TextView(context);
+        instructions.setText("On the same network, scan the code or type this address in your browser.");
+        instructions.setTextSize(14);
+        content.addView(instructions);
+        TextView address = new TextView(context);
+        address.setText(share.address());
+        address.setTextSize(17);
+        address.setTextIsSelectable(true);
+        address.setPadding(0, padding / 2, 0, 0);
+        content.addView(address);
+        AlertDialog dialog = new AlertDialog.Builder(context)
+                .setTitle("QR Code")
+                .setView(scroll)
+                .setPositiveButton("Close", null)
+                .create();
+        browserDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            synchronized (this) {
+                if (browserShare == share) stopBrowserShare();
+            }
+        });
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        dialog.show();
     }
 
     private boolean hasStorageAccess() {
@@ -207,6 +341,8 @@ public final class MainActivity extends NativeActivity {
         if (intent == null) return;
         String action = intent.getAction();
         if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+        boolean qr = intent.getComponent() != null
+                && intent.getComponent().getClassName().equals("com.gnomera.ezshare.nativeapp.QrShare");
         setIntent(new Intent(Intent.ACTION_MAIN));
         List<Uri> items = selectedUris(intent);
         if (items.isEmpty() && Intent.ACTION_SEND.equals(action)) {
@@ -217,7 +353,7 @@ public final class MainActivity extends NativeActivity {
             if (streams != null) items.addAll(streams);
         }
         items.removeIf(uri -> uri == null || !"content".equals(uri.getScheme()));
-        new Thread(() -> stageFiles(items, true), "ezshare-share-intent").start();
+        new Thread(() -> stageFiles(items, true, qr), "ezshare-share-intent").start();
     }
 
     public void chooseFiles() {
@@ -229,7 +365,7 @@ public final class MainActivity extends NativeActivity {
             try {
                 startActivityForResult(intent, PICK_FILES);
             } catch (RuntimeException error) {
-                nativePicked(new String[0], "Could not open the Android file picker.", false);
+                nativePicked(new String[0], "Could not open the Android file picker.", false, false);
             }
         });
     }
@@ -240,7 +376,7 @@ public final class MainActivity extends NativeActivity {
                 startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_FOLDER);
             } catch (RuntimeException error) {
-                nativePicked(new String[0], "Could not open the Android folder picker.", false);
+                nativePicked(new String[0], "Could not open the Android folder picker.", false, false);
             }
         });
     }
@@ -250,15 +386,15 @@ public final class MainActivity extends NativeActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == PICK_FILES) {
             if (resultCode != RESULT_OK || data == null) {
-                nativePicked(new String[0], null, false);
+                nativePicked(new String[0], null, false, false);
                 return;
             }
             List<Uri> items = selectedUris(data);
-            new Thread(() -> stageFiles(items, false), "ezshare-file-picker").start();
+            new Thread(() -> stageFiles(items, false, false), "ezshare-file-picker").start();
         } else if (requestCode == PICK_FOLDER) {
             Uri tree = resultCode == RESULT_OK && data != null ? data.getData() : null;
             if (tree == null) {
-                nativePicked(new String[0], null, false);
+                nativePicked(new String[0], null, false, false);
             } else {
                 new Thread(() -> stageFolder(tree), "ezshare-folder-picker").start();
             }
@@ -279,7 +415,7 @@ public final class MainActivity extends NativeActivity {
         return items;
     }
 
-    private void stageFiles(List<Uri> items, boolean shared) {
+    private void stageFiles(List<Uri> items, boolean shared, boolean qr) {
         List<File> temporary = new ArrayList<>();
         try {
             File batch = createBatch(temporary);
@@ -291,10 +427,10 @@ public final class MainActivity extends NativeActivity {
                 paths.add(destination.getAbsolutePath());
             }
             if (paths.isEmpty()) batch.delete();
-            nativePicked(paths.toArray(new String[0]), null, shared);
+            nativePicked(paths.toArray(new String[0]), null, shared, qr);
         } catch (IOException | RuntimeException error) {
             discard(temporary);
-            nativePicked(new String[0], "Could not read the selected files.", shared);
+            nativePicked(new String[0], "Could not read the selected files.", shared, qr);
         }
     }
 
@@ -307,10 +443,10 @@ public final class MainActivity extends NativeActivity {
             File slot = createDirectory(new File(batch, "0"), temporary);
             File folder = createDirectory(new File(slot, fileName(root)), temporary);
             stageChildren(tree, rootId, folder, 0, temporary);
-            nativePicked(new String[] { folder.getAbsolutePath() }, null, false);
+            nativePicked(new String[] { folder.getAbsolutePath() }, null, false, false);
         } catch (IOException | RuntimeException error) {
             discard(temporary);
-            nativePicked(new String[0], "Could not read the selected folder or store a temporary copy.", false);
+            nativePicked(new String[0], "Could not read the selected folder or store a temporary copy.", false, false);
         }
     }
 

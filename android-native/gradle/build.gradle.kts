@@ -2,6 +2,10 @@ plugins {
     id("com.android.application") version "8.7.0"
 }
 
+dependencies {
+    implementation("com.google.zxing:core:3.5.3")
+}
+
 val cargoManifest = providers.fileContents(layout.projectDirectory.file("../Cargo.toml")).asText
 val appVersion = Regex("""(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$""")
     .find(cargoManifest.get())?.groupValues?.get(1)

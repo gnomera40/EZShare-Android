@@ -16,10 +16,11 @@ use hyper::{
 };
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
+    rt::{TokioExecutor, TokioIo},
 };
 use tokio::{io::AsyncReadExt, sync::mpsc, time};
 use tokio_util::io::ReaderStream;
+pub use tokio_util::sync::CancellationToken;
 
 use crate::progress::Gauge;
 use crate::receiver::{
@@ -44,6 +45,7 @@ pub enum Action {
 
 pub struct Job {
     pub action: Action,
+    pub cancel: CancellationToken,
     pub complete: Box<dyn FnOnce(Outcome) + Send>,
 }
 
@@ -52,7 +54,9 @@ pub async fn work(receiver: &Receiver, mut jobs: mpsc::Receiver<Job>) {
     while let Some(job) = jobs.recv().await {
         let outcome = match job.action {
             Action::Pair { peer } => pair(&client, receiver, &peer).await,
-            Action::Send { peer, files } => send(&client, receiver, &peer, files).await,
+            Action::Send { peer, files } => {
+                send(&client, receiver, &peer, files, &job.cancel).await
+            }
         };
         (job.complete)(outcome);
     }
@@ -134,15 +138,29 @@ async fn send(
     receiver: &Receiver,
     peer: &NearbyPeer,
     files: Vec<PathBuf>,
+    cancel: &CancellationToken,
 ) -> Outcome {
     let count = files.len();
     receiver.transfers.lock().unwrap().reset_send();
     for (sent, path) in files.into_iter().enumerate() {
-        let result = if path.is_dir() {
-            send_folder(client, receiver, peer, &path).await
-        } else {
-            send_file(client, receiver, peer, path).await
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                receiver.transfers.lock().unwrap().reset_send();
+                return Ok(format!("Send cancelled. {sent} of {count} items sent."));
+            }
+            result = async {
+                if path.is_dir() {
+                    send_folder(client, receiver, peer, &path, cancel).await
+                } else {
+                    send_file(client, receiver, peer, path).await
+                }
+            } => result,
         };
+        if cancel.is_cancelled() && result.is_err() {
+            receiver.transfers.lock().unwrap().reset_send();
+            return Ok(format!("Send cancelled. {sent} of {count} items sent."));
+        }
         if let Err(err) = result {
             receiver.transfers.lock().unwrap().reset_send();
             return Err(format!("Sent {sent} of {count} items. {err}"));
@@ -190,6 +208,7 @@ async fn send_folder(
     receiver: &Receiver,
     peer: &NearbyPeer,
     root: &Path,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let name = root
         .file_name()
@@ -205,6 +224,9 @@ async fn send_folder(
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
+            if cancel.is_cancelled() {
+                return Err("Send cancelled.".into());
+            }
             let path = entry.map_err(|e| e.to_string())?.path();
             let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if crate::is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
@@ -296,13 +318,8 @@ async fn send_folder(
             }
             chunk.map(Frame::data)
         });
-    let (status, body) = transfer_response(
-        client,
-        request,
-        StreamBody::new(chunks).boxed_unsync(),
-        changes,
-    )
-    .await?;
+    let (status, body) =
+        transfer_response(request, StreamBody::new(chunks).boxed_unsync(), changes).await?;
     if status == StatusCode::NOT_FOUND {
         return Err("Update EZShare on the receiving device to transfer folders.".into());
     }
@@ -351,7 +368,7 @@ async fn send_file(
             .send(format!("{candidate} to {}", peer.name));
 
         let request = authorized_upload(client, receiver, peer, "upload").await?;
-        match upload(client, request, file, info.len(), &candidate, gauge.clone()).await? {
+        match upload(request, file, info.len(), &candidate, gauge.clone()).await? {
             UploadResult::Saved => {
                 gauge.finish();
                 return Ok(());
@@ -423,7 +440,6 @@ enum UploadResult {
 }
 
 async fn upload(
-    client: &LanClient,
     request: Builder,
     file: tokio::fs::File,
     size: u64,
@@ -474,7 +490,7 @@ async fn upload(
         )
         .header(header::CONTENT_LENGTH, length);
     let body = StreamBody::new(chunks).boxed_unsync();
-    let (status, body) = transfer_response(client, request, body, changes).await?;
+    let (status, body) = transfer_response(request, body, changes).await?;
     if status == StatusCode::CONFLICT
         && matches!(
             body.as_str(),
@@ -487,12 +503,52 @@ async fn upload(
 }
 
 async fn transfer_response(
-    client: &LanClient,
     request: Builder,
     body: Body,
+    changes: tokio::sync::watch::Receiver<()>,
+) -> Result<(StatusCode, String), String> {
+    let mut request = request.body(body).map_err(|_| "Could not build request.")?;
+    let address: SocketAddr = request
+        .uri()
+        .authority()
+        .and_then(|authority| authority.as_str().parse().ok())
+        .ok_or("Invalid receiver address.")?;
+    let path = request
+        .uri()
+        .path()
+        .parse()
+        .map_err(|_| "Invalid upload path.")?;
+    *request.uri_mut() = path;
+    request
+        .headers_mut()
+        .insert(header::HOST, address.to_string().parse().unwrap());
+    let socket = time::timeout(CONTROL_TIMEOUT, tokio::net::TcpStream::connect(address))
+        .await
+        .map_err(|_| "Device did not respond.")?
+        .map_err(|_| "Could not reach the device.")?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(|_| "Could not start the transfer.")?;
+    let upload = async {
+        let mut response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| "Connection closed during transfer.".to_owned())?;
+        Ok((response.status(), response_text(&mut response).await?))
+    };
+    let result = wait_for_upload(upload, changes);
+    tokio::pin!(result);
+    // Owning the connection here closes the upload socket when the send is cancelled.
+    tokio::select! {
+        result = &mut result => result,
+        _ = connection => result.await,
+    }
+}
+
+async fn wait_for_upload(
+    upload: impl Future<Output = Result<(StatusCode, String), String>>,
     mut changes: tokio::sync::watch::Receiver<()>,
 ) -> Result<(StatusCode, String), String> {
-    let upload = response(client, request, body);
     tokio::pin!(upload);
     loop {
         tokio::select! {

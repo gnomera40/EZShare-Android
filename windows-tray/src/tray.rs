@@ -51,7 +51,7 @@ use crate::{
     progress::ProgressDisplay,
     receiver::{NearbyPeer, Receipt, Receiver},
     send_to,
-    sender::{Action, Job},
+    sender::{Action, CancellationToken, Job},
     theme::Theme,
     tray_badge::TrayBadge,
 };
@@ -90,6 +90,7 @@ const RECEIVE_PROGRESS: u32 = 22;
 const SEND_FOLDER: u32 = 23;
 const CHECK_UPDATES: u32 = 24;
 const UNPAIR_DEVICE: u32 = 25;
+const CANCEL_SEND: u32 = 26;
 const DEVICE_ONLINE: usize = 1;
 const DEVICE_PAIRED: usize = 2;
 const SEND_TO_TIMER: usize = 4;
@@ -133,6 +134,7 @@ struct Tray {
     peers: RefCell<Vec<NearbyPeer>>,
     jobs: tokio::sync::mpsc::Sender<Job>,
     busy: Cell<bool>,
+    sending: RefCell<Option<CancellationToken>>,
     hide_after_send: Cell<bool>,
     app_icon: HICON,
     receiving_icon: Option<TrayBadge>,
@@ -209,6 +211,7 @@ pub fn run(
             peers: RefCell::new(Vec::new()),
             jobs,
             busy: Cell::new(false),
+            sending: RefCell::new(None),
             hide_after_send: Cell::new(false),
             app_icon,
             receiving_icon: TrayBadge::new(app_icon),
@@ -453,6 +456,7 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 JOB_FINISHED => {
+                    state.sending.borrow_mut().take();
                     let result = state.outcome.lock().unwrap().take();
                     if let Some(result) = result {
                         match result {
@@ -676,6 +680,13 @@ unsafe fn action(hwnd: HWND, state: &Tray, selection: u32) {
                         "Sending folder…",
                     );
                 }
+            }
+            CANCEL_SEND => {
+                if let Some(cancel) = state.sending.borrow_mut().take() {
+                    cancel.cancel();
+                }
+                set_status(hwnd, "Cancelling send…");
+                update_buttons(hwnd, state);
             }
             HIDE => {
                 hide_window(hwnd);
@@ -914,6 +925,16 @@ unsafe fn create_controls(hwnd: HWND, module: HANDLE) -> io::Result<()> {
         ("STATIC", "", DISCOVERY_STATUS, label, 14, 204, 430, 19),
         ("BUTTON", "Send files", SEND_FILES, button, 14, 228, 93, 29),
         ("BUTTON", "Unpair", UNPAIR_DEVICE, button, 116, 228, 93, 29),
+        (
+            "BUTTON",
+            "Cancel send",
+            CANCEL_SEND,
+            button,
+            218,
+            228,
+            118,
+            29,
+        ),
         ("BUTTON", "Pair device", PAIR_PEER, button, 345, 228, 99, 29),
         (
             "STATIC",
@@ -1052,6 +1073,10 @@ unsafe fn update_buttons(hwnd: HWND, state: &Tray) {
     unsafe {
         let peer = selected_peer(hwnd, state);
         let available = !state.busy.get();
+        let cancel = GetDlgItem(hwnd, CANCEL_SEND as i32);
+        let can_cancel = state.sending.borrow().is_some();
+        EnableWindow(cancel, can_cancel as i32);
+        ShowWindow(cancel, if can_cancel { SW_SHOW } else { SW_HIDE });
         for button in [SEND_FILES, SEND_FOLDER, UNPAIR_DEVICE] {
             EnableWindow(
                 GetDlgItem(hwnd, button as i32),
@@ -1163,10 +1188,12 @@ unsafe fn submit(hwnd: HWND, state: &Tray, action: Action, status: &str) -> bool
         return false;
     }
     let is_send = matches!(&action, Action::Send { .. });
+    let cancel = CancellationToken::new();
     let window = hwnd as usize;
     let outcome = state.outcome.clone();
     let job = Job {
         action,
+        cancel: cancel.clone(),
         complete: Box::new(move |result| {
             *outcome.lock().unwrap() = Some(result);
             unsafe {
@@ -1177,6 +1204,7 @@ unsafe fn submit(hwnd: HWND, state: &Tray, action: Action, status: &str) -> bool
     unsafe {
         if state.jobs.try_send(job).is_ok() {
             state.busy.set(true);
+            *state.sending.borrow_mut() = is_send.then_some(cancel);
             if is_send && (IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0) {
                 state.hide_after_send.set(true);
                 show_window(hwnd, state);

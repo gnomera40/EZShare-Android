@@ -29,7 +29,7 @@ use tokio::{
     time,
 };
 
-use crate::progress::Transfers;
+use crate::progress::{Gauge, Transfers};
 use crate::sender;
 
 const DISCOVERY_PORT: u16 = 45723;
@@ -1005,22 +1005,13 @@ async fn receive_folder(
             }
             Some("file") => {
                 fs::create_dir_all(path.parent().unwrap()).map_err(|_| cannot_save())?;
-                let mut output = tokio::fs::OpenOptions::new()
+                let output = tokio::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(path)
                     .await
                     .map_err(|_| cannot_save())?;
-                while let Some(chunk) = time::timeout(TRANSFER_IDLE, part.chunk())
-                    .await
-                    .map_err(|_| stalled())?
-                    .map_err(|_| bad_upload())?
-                {
-                    output.write_all(&chunk).await.map_err(|_| cannot_save())?;
-                    bytes += chunk.len() as u64;
-                    gauge.update(bytes, total);
-                }
-                output.flush().await.map_err(|_| cannot_save())?;
+                receive_bytes(&mut part, output, &gauge, &mut bytes, total).await?;
             }
             _ => return Err(bad_upload()),
         }
@@ -1112,7 +1103,7 @@ async fn save_upload(
         .ok_or_else(|| reply(StatusCode::BAD_REQUEST, "Invalid filename"))?
         .to_owned();
     let temp = NamedTempFile::new_in(inbox).map_err(|_| cannot_save())?;
-    let mut output = tokio::fs::File::from_std(temp.reopen().map_err(|_| cannot_save())?);
+    let output = tokio::fs::File::from_std(temp.reopen().map_err(|_| cannot_save())?);
     let total = header(file.headers(), "content-length")
         .and_then(|value| value.parse().ok())
         .or(length);
@@ -1121,16 +1112,8 @@ async fn save_upload(
         .lock()
         .unwrap()
         .receive(format!("From {sender} · {name}"), total);
-    let mut received = 0u64;
-    while let Some(chunk) = time::timeout(TRANSFER_IDLE, file.chunk())
-        .await
-        .map_err(|_| stalled())?
-        .map_err(|_| bad_upload())?
-    {
-        output.write_all(&chunk).await.map_err(|_| cannot_save())?;
-        received += chunk.len() as u64;
-        gauge.update(received, total);
-    }
+    let mut received = 0;
+    receive_bytes(&mut file, output, &gauge, &mut received, total).await?;
     drop(file);
     if time::timeout(TRANSFER_IDLE, parts.next_field())
         .await
@@ -1140,9 +1123,32 @@ async fn save_upload(
     {
         return Err(reply(StatusCode::BAD_REQUEST, "Send one file per request"));
     }
-    output.flush().await.map_err(|_| cannot_save())?;
-    drop(output);
     save_copy(temp, inbox, &name).map_err(|_| cannot_save())
+}
+
+async fn receive_bytes(
+    part: &mut Field<'_>,
+    mut output: tokio::fs::File,
+    gauge: &Gauge,
+    received: &mut u64,
+    total: Option<u64>,
+) -> Result<(), Reply> {
+    let result = async {
+        while let Some(chunk) = time::timeout(TRANSFER_IDLE, part.chunk())
+            .await
+            .map_err(|_| stalled())?
+            .map_err(|_| bad_upload())?
+        {
+            output.write_all(&chunk).await.map_err(|_| cannot_save())?;
+            *received += chunk.len() as u64;
+            gauge.update(*received, total);
+        }
+        Ok(())
+    }
+    .await;
+    // Drain pending disk writes before the caller deletes an incomplete staging file on Windows.
+    let flushed = output.flush().await.map_err(|_| cannot_save());
+    result.and(flushed)
 }
 
 fn save_copy(mut temp: NamedTempFile, inbox: &Path, name: &str) -> io::Result<String> {
@@ -1314,7 +1320,7 @@ mod tests {
 
     #[tokio::test]
     async fn windows_and_android_peers_pair_and_transfer_files() {
-        use crate::sender::{Action, Job};
+        use crate::sender::{Action, CancellationToken, Job};
 
         let root = tempfile::tempdir().unwrap();
         let open = |name: &str| {
@@ -1366,6 +1372,7 @@ mod tests {
                     action: Action::Pair {
                         peer: first.nearby_peers().remove(0),
                     },
+                    cancel: CancellationToken::new(),
                     complete: Box::new(move |result| {
                         let _ = done.send(result);
                     }),
@@ -1407,6 +1414,7 @@ mod tests {
                     peer: peer.clone(),
                     files: files.to_vec(),
                 },
+                cancel: CancellationToken::new(),
                 complete: Box::new(move |result| {
                     let _ = done.send(result);
                 }),
@@ -1447,6 +1455,7 @@ mod tests {
                         peer: peer.clone(),
                         files: vec![folder.clone()],
                     },
+                    cancel: CancellationToken::new(),
                     complete: Box::new(move |result| {
                         let _ = done.send(result);
                     }),
@@ -1463,6 +1472,70 @@ mod tests {
             assert_eq!(
                 fs::read(received.join("photo.txt")).unwrap(),
                 b"folder file"
+            );
+        }
+
+        let incoming = second.receive_folder().join("First renamed");
+        let mut saved_before: Vec<_> = fs::read_dir(&incoming)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        saved_before.sort();
+        let large_file = root.path().join("cancelled.bin");
+        let large_folder = root.path().join("Cancelled folder");
+        fs::create_dir(&large_folder).unwrap();
+        for path in [&large_file, &large_folder.join("large.bin")] {
+            File::create(path)
+                .unwrap()
+                .set_len(64 * 1024 * 1024)
+                .unwrap();
+        }
+        for path in [large_file, large_folder] {
+            let cancel = CancellationToken::new();
+            let cancel_on_receive = cancel.clone();
+            second.transfers.lock().unwrap().on_receiving(move || {
+                cancel_on_receive.cancel();
+            });
+            let (done, outcome) = oneshot::channel();
+            queue
+                .send(Job {
+                    action: Action::Send {
+                        peer: peer.clone(),
+                        files: vec![path.clone()],
+                    },
+                    cancel,
+                    complete: Box::new(move |result| {
+                        let _ = done.send(result);
+                    }),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                time::timeout(Duration::from_secs(5), outcome)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                "Send cancelled. 0 of 1 items sent."
+            );
+            time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut saved: Vec<_> = fs::read_dir(&incoming)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    saved.sort();
+                    if saved == saved_before {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Receiver did not remove the cancelled transfer");
+            assert!(
+                path.exists(),
+                "Cancellation must preserve the original selection"
             );
         }
 

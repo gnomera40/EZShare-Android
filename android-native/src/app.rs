@@ -14,7 +14,7 @@ use std::{
 
 use ezshare_nearby::{
     receiver::{self, DevicePlatform, NearbyPeer, PAIRING_LIFETIME, Receiver},
-    sender::{Action, Job},
+    sender::{Action, CancellationToken, Job},
 };
 use ezshare_release_check::{Platform, Update};
 use jni::{
@@ -35,7 +35,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum Event {
     Pairing(Approval),
-    Picked(Result<StagedFiles, String>, bool),
+    Picked {
+        result: Result<StagedFiles, String>,
+        shared: bool,
+        qr: bool,
+    },
     PlatformError(String),
     SharedStorageChanged,
     StorageRestoreError(String),
@@ -70,6 +74,7 @@ struct Screen {
     approval: Option<Approval>,
     picking_for: Option<(NearbyPeer, bool)>,
     shared: Option<StagedFiles>,
+    sending: Option<CancellationToken>,
 }
 
 #[unsafe(no_mangle)]
@@ -273,8 +278,9 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
             return;
         };
         if let Some(files) = state.shared.take() {
+            let _ = android_call(&activity, "stopBrowserShare");
             ui.set_shared_files(0);
-            send_selection(&ui, &send_queue, &send_events, peer, files, false);
+            state.sending = send_selection(&ui, &send_queue, &send_events, peer, files, false);
             return;
         }
         state.picking_for = Some((peer, folder));
@@ -301,10 +307,35 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
 
     let weak = ui.as_weak();
     let state = screen.clone();
+    ui.on_cancel_send(move || {
+        if let Some(ui) = weak.upgrade()
+            && let Some(cancel) = state.borrow_mut().sending.take()
+        {
+            cancel.cancel();
+            ui.set_can_cancel_send(false);
+            ui.set_status("Cancelling send…".into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = screen.clone();
+    let activity = app.clone();
     ui.on_clear_share(move || {
+        let _ = android_call(&activity, "stopBrowserShare");
         state.borrow_mut().shared = None;
         if let Some(ui) = weak.upgrade() {
             ui.set_shared_files(0);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = screen.clone();
+    let activity = app.clone();
+    ui.on_show_qr_code(move || {
+        if let Some(ui) = weak.upgrade()
+            && let Some(files) = state.borrow().shared.as_ref()
+        {
+            show_browser_share(&ui, &activity, files);
         }
     });
 
@@ -333,22 +364,36 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
                     ui.set_request(approval.name.as_str().into());
                     state.approval = Some(approval);
                 }
-                Event::Picked(result, true) => match result {
+                Event::Picked {
+                    result,
+                    shared: true,
+                    qr,
+                } => match result {
                     Ok(files) if !files.0.is_empty() => {
+                        let _ = android_call(&app, "stopBrowserShare");
                         ui.set_shared_files(files.0.len().try_into().unwrap_or(i32::MAX));
+                        ui.set_page(0);
+                        ui.set_status("Choose QR Code or a paired device".into());
+                        if qr {
+                            show_browser_share(&ui, &app, &files);
+                        }
                         state.shared = Some(files);
-                        ui.set_status("Choose a paired device to send these files".into());
                     }
                     Ok(_) => ui.set_status("No files were attached to the share".into()),
                     Err(error) => ui.set_status(error.into()),
                 },
-                Event::Picked(result, false) => {
+                Event::Picked {
+                    result,
+                    shared: false,
+                    ..
+                } => {
                     let peer = state.picking_for.take();
                     ui.set_busy(false);
                     match (peer, result) {
                         (_, Err(error)) => ui.set_status(error.into()),
                         (Some((peer, folder)), Ok(files)) if !files.0.is_empty() => {
-                            send_selection(&ui, &queue, &events, peer, files, folder);
+                            state.sending =
+                                send_selection(&ui, &queue, &events, peer, files, folder);
                         }
                         _ => ui.set_status("Selection cancelled".into()),
                     }
@@ -362,6 +407,8 @@ fn run(ui: &MainWindow, app: AndroidApp, data: PathBuf) -> Result<(), Box<dyn st
                     ui.set_status(format!("Received {name}").into());
                 }
                 Event::Finished(result) => {
+                    state.sending = None;
+                    ui.set_can_cancel_send(false);
                     ui.set_busy(false);
                     ui.set_status(result.unwrap_or_else(|error| error).into());
                 }
@@ -504,10 +551,12 @@ fn submit(
     action: Action,
     status: &str,
     files: Option<StagedFiles>,
-) {
+) -> Option<CancellationToken> {
     let events = events.clone();
+    let cancel = CancellationToken::new();
     let job = Job {
         action,
+        cancel: cancel.clone(),
         complete: Box::new(move |result| {
             drop(files);
             let _ = events.send(Event::Finished(result));
@@ -516,8 +565,10 @@ fn submit(
     if queue.try_send(job).is_ok() {
         ui.set_busy(true);
         ui.set_status(status.into());
+        Some(cancel)
     } else {
         ui.set_status("Nearby is busy or unavailable".into());
+        None
     }
 }
 
@@ -528,7 +579,7 @@ fn send_selection(
     peer: NearbyPeer,
     files: StagedFiles,
     folder: bool,
-) {
+) -> Option<CancellationToken> {
     let action = Action::Send {
         peer,
         files: files.0.clone(),
@@ -538,7 +589,9 @@ fn send_selection(
     } else {
         "Sending files"
     };
-    submit(ui, queue, events, action, status, Some(files));
+    let cancel = submit(ui, queue, events, action, status, Some(files));
+    ui.set_can_cancel_send(cancel.is_some());
+    cancel
 }
 
 fn confirm(name: &str, events: &mpsc::Sender<Event>) -> bool {
@@ -557,6 +610,28 @@ fn confirm(name: &str, events: &mpsc::Sender<Event>) -> bool {
         && result
             .recv_timeout(expires.saturating_duration_since(Instant::now()))
             .unwrap_or(false)
+}
+
+fn show_browser_share(ui: &MainWindow, app: &AndroidApp, files: &StagedFiles) {
+    let opened = with_activity(app, |env, activity| {
+        let paths =
+            env.new_object_array(files.0.len() as i32, "java/lang/String", JObject::null())?;
+        for (index, path) in files.0.iter().enumerate() {
+            let entry = env.new_string(path.to_string_lossy())?;
+            env.set_object_array_element(&paths, index as i32, &entry)?;
+            env.delete_local_ref(entry)?;
+        }
+        env.call_method(
+            activity,
+            "showBrowserShare",
+            "([Ljava/lang/String;)V",
+            &[JValue::Object(&paths)],
+        )?;
+        Ok(())
+    });
+    if opened.is_err() {
+        ui.set_status("Could not open QR sharing".into());
+    }
 }
 
 fn android_call(app: &AndroidApp, method: &str) -> jni::errors::Result<()> {
@@ -622,11 +697,16 @@ extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativePicked<
     paths: JObjectArray<'a>,
     error: JString<'a>,
     shared: jboolean,
+    qr: jboolean,
 ) {
     if !error.is_null() {
         let message =
             java_string(&mut env, &error).unwrap_or_else(|_| "Could not import files".into());
-        dispatch(Event::Picked(Err(message), shared != 0));
+        dispatch(Event::Picked {
+            result: Err(message),
+            shared: shared != 0,
+            qr: qr != 0,
+        });
         return;
     }
     let result = (|| {
@@ -639,10 +719,11 @@ extern "system" fn Java_com_gnomera_ezshare_nativeapp_MainActivity_nativePicked<
         }
         Ok(result)
     })();
-    dispatch(Event::Picked(
-        result.map_err(|_: jni::errors::Error| "Could not import files".into()),
-        shared != 0,
-    ));
+    dispatch(Event::Picked {
+        result: result.map_err(|_: jni::errors::Error| "Could not import files".into()),
+        shared: shared != 0,
+        qr: qr != 0,
+    });
 }
 
 #[unsafe(no_mangle)]
